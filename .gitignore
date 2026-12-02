@@ -1,19 +1,12 @@
 # ==============================================================================
-# zapret2 Desktop Supervisor & GUI - Git Ignore Specification
+# zapret2 GUI (egui) - Git Ignore Specification
 # ==============================================================================
 
-# Node / Frontend Build Outputs
-node_modules/
+# Release packaging output (scripts/build_dist.ps1)
 dist/
-dist-ssr/
-*.local
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
 # Rust / Cargo Build Outputs
-src-tauri/target/
+app/target/
 **/target/
 **/*.rs.bk
 *.pdb
@@ -56,11 +49,9 @@ err.txt
 update_zapret2.bat
 push_to_github.bat
 
-# Assembled portable app layout (scripts/make_portable.ps1)
-portable/
 
-# Dev junction so cargo test (cwd=src-tauri) resolves the repo lists dir
-src-tauri/lists
+# Dev junction so cargo test (cwd=app) resolves the repo lists dir
+app/lists
 
 # Editor & OS Metadata
 .vscode/

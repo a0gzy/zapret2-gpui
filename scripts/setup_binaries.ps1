@@ -1,6 +1,10 @@
 # ==============================================================================
 # zapret2 Desktop GUI - Upstream Binaries Setup Script
 # ==============================================================================
+# -SkipMonkey: skip the hidden-driver (Monkey) build, which needs Visual
+# Studio. The app then simply has no "hidden driver" option available.
+param([switch]$SkipMonkey)
+
 $ErrorActionPreference = "Stop"
 
 $BinDir = Join-Path $PSScriptRoot "..\bin"
@@ -176,11 +180,6 @@ if ($NeedsFlowseal) {
     if (Test-Path $W1) { Test-Authenticode -Path $W1 }
 }
 
-# Ensure root copies exist for direct access
-if (Test-Path (Join-Path $BinDir "WinDivert.dll")) { Copy-Item (Join-Path $BinDir "WinDivert.dll") (Join-Path $PSScriptRoot "..\WinDivert.dll") -Force }
-if (Test-Path (Join-Path $BinDir "WinDivert64.sys")) { Copy-Item (Join-Path $BinDir "WinDivert64.sys") (Join-Path $PSScriptRoot "..\WinDivert64.sys") -Force }
-if (Test-Path (Join-Path $BinDir "cygwin1.dll")) { Copy-Item (Join-Path $BinDir "cygwin1.dll") (Join-Path $PSScriptRoot "..\cygwin1.dll") -Force }
-if (Test-Path (Join-Path $BinDir "winws2.exe")) { Copy-Item (Join-Path $BinDir "winws2.exe") (Join-Path $PSScriptRoot "..\winws2.exe") -Force }
 
 # 4. Optional: winws2-split.exe from our own fork (mqclass/zapret2).
 #    This is the split-enforcing winws2 build the supervisor launches when
@@ -215,6 +214,9 @@ if (-not (Test-Path $SplitTarget)) {
     Test-PinnedHash -Path $SplitTarget -ExpectedSha256 $SplitPinSha256 -Label "mqclass/zapret2 winws2-split.exe"
 }
 
+if ($SkipMonkey) {
+    Write-Warning "Monkey (hidden driver) build skipped by -SkipMonkey."
+} else {
 # 5. Hidden driver (Monkey): a full copy of bin/ with the renamed
 #    WinDivert pair, so the engine can run with the driver masked as
 #    "Monkey" for game anti-cheats. The engine spawns with CWD = its
@@ -406,6 +408,8 @@ Write-Host "    [+] Renamed WinDivert.dll built from WinDivert v2.2.2 sources + 
 # which is expected. The .sys is the signed stock driver.
 Test-Authenticode -Path $MonkeySys
 Test-Authenticode -Path $MonkeyDll
+
+} # end of the Monkey step
 
 # Verify files and distinct binaries
 $w1 = Join-Path $BinDir "winws.exe"

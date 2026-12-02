@@ -8,12 +8,12 @@ Supervisor & GUI**: двухбинарную схему (GUI + фоновая с
 
 ## 🧩 Два бинарника, а не один
 
-Приложение собирается из **двух** исполняемых файлов (Cargo-пакет `zapret2-supervisor`):
+Приложение собирается из **двух** исполняемых файлов (Cargo-пакет `zapret2` в каталоге `app/`):
 
 | Бинарник | Исходник | Роль |
 |---|---|---|
-| `zapret2.exe` | `src-tauri/src/main.rs` (Tauri, `productName: "zapret2"`) | GUI: окно, трей, команды, автозапуск. |
-| `zapret2-svc.exe` | `src-tauri/src/bin/svc.rs` (`[[bin]] name = "zapret2-svc"`) | Headless-служба: владеет движком и bridge, переживает закрытие GUI. |
+| `zapret2.exe` | `app/src/native/main.rs` (нативный egui) | GUI: окно, трей, автоподбор, сторож, автозапуск, обновления. |
+| `zapret2-svc.exe` | `app/src/bin/svc.rs` (`[[bin]] name = "zapret2-svc"`) | Headless-служба: владеет движком и bridge, переживает закрытие GUI. |
 
 Служба — не «дубликат GUI», а отдельный headless-процесс. GUI может работать в двух
 режимах (см. ниже): сам держать движок (**LOCAL**) либо подключиться к службе

@@ -5,9 +5,9 @@
 # zapret2-gui
 
 <p align="center">
-  <a href="https://github.com/mqclass/zapret2-gui/releases/latest"><img src="https://img.shields.io/github/v/release/mqclass/zapret2-gui?style=flat&color=brightgreen&label=Latest%20Release" alt="Latest Release" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/releases"><img src="https://img.shields.io/github/downloads/mqclass/zapret2-gui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/stargazers"><img src="https://img.shields.io/github/stars/mqclass/zapret2-gui?style=flat&color=yellow&label=Stars" alt="Stars" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/releases/latest"><img src="https://img.shields.io/github/v/release/a0gzy/zapret2-egui?style=flat&color=brightgreen&label=Latest%20Release" alt="Latest Release" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/releases"><img src="https://img.shields.io/github/downloads/a0gzy/zapret2-egui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/stargazers"><img src="https://img.shields.io/github/stars/a0gzy/zapret2-egui?style=flat&color=yellow&label=Stars" alt="Stars" /></a>
 </p>
 
 Программа для свободного интернета: без блокировок, замедлений и чужих решений, что вам можно смотреть и читать. YouTube, Discord и заблокированные сайты снова открываются, и весь интернет снова работает так, как должен. Без VPN и без серверов за границей: весь обход работает локально на вашем компьютере.
@@ -16,7 +16,7 @@
 
 Внутри движок [zapret2](https://github.com/bol-van/zapret2) от bol-van, который обманывает DPI, систему провайдера, которая рассматривает трафик и режет соединения с запрещёнными сайтами. Архив с программой весит 17 мегабайт, его не стыдно переслать другу прямо в мессенджере.
 
-[Скачать последнюю версию](https://github.com/mqclass/zapret2-gui/releases) · [English version](README_EN.md)
+[Скачать последнюю версию](https://github.com/a0gzy/zapret2-egui/releases) · [English version](README_EN.md)
 
 <p align="center">
   <img src="assets/screenshot.png" width="860" alt="Главное окно zapret2-gui" />
@@ -38,13 +38,13 @@
 - **Не умирает вместе с окном.** При закрытии программа сворачивается в трей, а обход держит отдельная фоновая служба. Закроете окно через диспетчер задач, обход продолжит работать. Остановите службу, и после неё не останется зависших драйверов и сломанного интернета: зависшие драйверы и мёртвая сеть после выключения это вечная болезнь подобных программ, здесь служба прибирает за собой.
 - **Автозапуск вместе с Windows.** Настроил один раз и забыл: при входе в систему обход включается сам, без лишних окон и подтверждений.
 - **Свои сайты и конфиги.** Нужный вам сайт не открывается? Добавьте его домен в список прямо из окна. Чужие конфиги импортируются из .bat-файлов, есть [руководство по конфигам](CONFIG_GUIDE.md).
-- **Интерфейс на трёх языках:** русский, английский, украинский.
+- **Нативный интерфейс** без браузерного движка: быстрый запуск и мало памяти.
 
 ## Как пользоваться
 
 Нужны Windows 10 или 11, 64 бита.
 
-1. Скачайте архив `zapret2-v<версия>-windows-x64.zip` со [страницы релизов](https://github.com/mqclass/zapret2-gui/releases) и распакуйте в любую папку.
+1. Скачайте архив `zapret2-v<версия>-win64.zip` со [страницы релизов](https://github.com/a0gzy/zapret2-egui/releases) и распакуйте в любую папку.
 2. Запустите `zapret2.exe`. Программа попросит права администратора: они нужны драйверу, который заворачивает трафик в обход.
 3. Нажмите «Включить обход» и ответьте, что хотите разблокировать. Всё.
 
@@ -60,19 +60,36 @@
 
 ## Сборка из исходников
 
-Нужны Node.js 18+, Rust stable и Tauri CLI v2.
+Нужны Rust stable и C/C++ toolchain (MSVC из Visual Studio Build Tools или MinGW-w64). Интерфейс — нативный egui, WebView2 и Node.js не нужны.
 
 ```powershell
-git clone https://github.com/mqclass/zapret2-gui.git
-cd zapret2-gui
-npm install
-powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
-npm run build
-cd src-tauri
-cargo build --release
+git clone https://github.com/a0gzy/zapret2-egui.git
+cd zapret2-egui
+powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1
 ```
 
-Готовый файл: `src-tauri/target/release/zapret2-supervisor.exe`.
+Скрипт сам скачает движок (`setup_binaries.ps1`, закреплённые релизы со сверкой
+SHA256), соберёт программу и положит в `dist\`:
+
+- `zapret2-v<версия>-win64.zip` — портативная папка: `zapret2.exe`, `zapret2-svc.exe`, `bin\`, `lists\`, `strategies\`. Этот же архив программа скачивает при автообновлении;
+- `zapret2-v<версия>-win64.exe` — один файл со встроенным движком: при первом запуске распаковывает всё нужное рядом с собой, поэтому положите его в отдельную папку. При новой версии файлы движка обновляются, ваши списки сайтов не перезаписываются;
+- `SHA256SUMS.txt` — контрольные суммы.
+
+Без Visual Studio сборка идёт через GNU-тулчейн Rust и MinGW-w64 (`-MingwBin <путь к mingw64\bin>`),
+скрытый драйвер (Monkey) при этом не собирается.
+
+Релиз: поднимите версию в `app/Cargo.toml` и запушьте тег `v<версия>` — GitHub Actions (`.github/workflows/release.yml`) соберёт `dist\` и опубликует релиз, а установленные копии программы предложат обновиться.
+
+Движок всегда работает в `zapret2-svc.exe`, окно при закрытии уходит в трей,
+«Выход» в меню трея останавливает обход и службу.
+
+Ключи запуска:
+
+- `--autostart` (его ставит задача автозапуска) — старт свёрнутым в трей и включение обхода на последней стратегии;
+- `--unpack` — только распаковать встроенный движок рядом с exe и выйти;
+- `--screenshot-tour <папка>` — пройти по всем экранам и сохранить PNG каждого (для README и ревью), обход и проверки при этом не запускаются.
+
+[План развития](ROADMAP.md).
 
 ## Откуда берутся бинарники
 
@@ -84,7 +101,7 @@ Linux-версия уже написана и живёт в ветке dev: то
 
 ## Нашли баг?
 
-Программа делается одним человеком, и проверить её на всех провайдерах и компьютерах он один не может. Поэтому сообщения о багах реально помогают: по ним программа становится лучше. Если что-то не работает, [создайте обращение](https://github.com/mqclass/zapret2-gui/issues/new/choose): там короткая форма, которая подскажет, что написать. Самое полезное, что можно указать: версию программы, вашего провайдера и результат проверки сайта, который не открывается, — он собирается на вкладке «Диагностика».
+Программа делается одним человеком, и проверить её на всех провайдерах и компьютерах он один не может. Поэтому сообщения о багах реально помогают: по ним программа становится лучше. Если что-то не работает, [создайте обращение](https://github.com/a0gzy/zapret2-egui/issues/new/choose): там короткая форма, которая подскажет, что написать. Самое полезное, что можно указать: версию программы, вашего провайдера и результат проверки сайта, который не открывается, — он собирается на вкладке «Диагностика».
 
 ## Спасибо
 

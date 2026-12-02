@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      # Two list tests resolve `lists` from the package dir (cwd = app).
+      - name: Link lists for tests
+        shell: pwsh
+        run: New-Item -ItemType Junction -Path app/lists -Target (Resolve-Path lists).Path
+
+      - name: Tests
+        run: cargo test --locked --manifest-path app/Cargo.toml
+
+      - name: Build
+        run: cargo build --locked --release --manifest-path app/Cargo.toml
+
+  linux-svc:
+    name: Linux service build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Build zapret2-svc
+        run: cargo build --locked --manifest-path app/Cargo.toml --bin zapret2-svc
