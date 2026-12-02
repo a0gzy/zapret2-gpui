@@ -12,8 +12,8 @@
 # GitHub release and swaps its install folder.
 #
 # Engine files come from scripts\setup_binaries.ps1 (pinned upstream
-# releases, SHA256-verified). Without Visual Studio the hidden-driver
-# (Monkey) build is skipped.
+# releases, SHA256-verified). The hidden-driver (Monkey) DLL is built with
+# Visual Studio when present, otherwise with MinGW-w64 gcc (-MingwBin).
 #
 # Toolchain: MSVC when Visual Studio is installed, otherwise the GNU Rust
 # toolchain with MinGW-w64 from -MingwBin.
@@ -38,10 +38,12 @@ $Name = "zapret2-v$Version-win64"
 # 1. Engine files.
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 $HasVs = Test-Path $VsWhere
-if (-not (Test-Path (Join-Path $Root "bin\winws2.exe"))) {
-    Write-Host "==> Fetching engine files" -ForegroundColor Cyan
+$NeedEngine = -not (Test-Path (Join-Path $Root "bin\winws2.exe"))
+$NeedMonkey = -not (Test-Path (Join-Path $Root "bin\monkey\WinDivert.dll"))
+if ($NeedEngine -or $NeedMonkey) {
+    Write-Host "==> Fetching engine files and building the hidden driver DLL" -ForegroundColor Cyan
     $Setup = Join-Path $PSScriptRoot "setup_binaries.ps1"
-    if ($HasVs) { & $Setup } else { & $Setup -SkipMonkey }
+    if ($HasVs) { & $Setup } else { & $Setup -MingwBin $MingwBin }
 }
 
 # 2. Toolchain.

@@ -118,6 +118,7 @@ impl NetworkPage {
                     theme::busy(ui, "Определяем сетевой адаптер…");
                     return;
                 };
+                if !shared.screenshot_mode {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::faint("Адаптер"));
                     ui.label(RichText::new(&status.adapter_name).color(TEXT_2).size(13.0));
@@ -133,6 +134,7 @@ impl NetworkPage {
                         theme::pill(ui, "SPLIT-DNS", GOOD);
                     }
                 });
+                }
                 ui.add_space(6.0);
 
                 let scope = shared.settings.dns_scope;

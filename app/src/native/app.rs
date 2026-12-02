@@ -19,6 +19,8 @@ pub struct Shared {
     pub settings: AppSettings,
     pub strategies: Vec<LuaStrategy>,
     pub elevated: bool,
+    /// `--screenshot-tour`: pages hide personal data (running programs).
+    pub screenshot_mode: bool,
     toasts: Vec<Toast>,
     pub nav: Option<Page>,
     pub classify: Option<(String, String)>,
@@ -224,7 +226,12 @@ impl NativeApp {
                 },
                 settings,
                 strategies,
-                elevated: !cfg!(windows) || crate::platform::is_elevated().unwrap_or(false),
+                // The tour documents the normal state: release builds always
+                // run elevated through their manifest.
+                elevated: tour.is_some()
+                    || !cfg!(windows)
+                    || crate::platform::is_elevated().unwrap_or(false),
+                screenshot_mode: tour.is_some(),
                 toasts,
                 nav: None,
                 classify: None,

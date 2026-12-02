@@ -1,9 +1,13 @@
 # ==============================================================================
 # zapret2 Desktop GUI - Upstream Binaries Setup Script
 # ==============================================================================
-# -SkipMonkey: skip the hidden-driver (Monkey) build, which needs Visual
-# Studio. The app then simply has no "hidden driver" option available.
-param([switch]$SkipMonkey)
+# -SkipMonkey: skip the hidden-driver (Monkey) build (it needs Visual Studio
+# or MinGW-w64). The app then simply has no "hidden driver" option.
+param(
+    [switch]$SkipMonkey,
+    # MinGW-w64 bin folder for the Monkey DLL when Visual Studio is absent.
+    [string]$MingwBin = ""
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -295,6 +299,44 @@ if ($clonedCommit -ne $WinDivertCommit) {
 git -C $WDSrc apply $MonkeyPatch
 if ($LASTEXITCODE -ne 0) { throw "Monkey setup: the rename patch does not apply to WinDivert $WinDivertTag." }
 
+# Toolchain for the renamed DLL: MSBuild from Visual Studio when present,
+# otherwise MinGW-w64 gcc with WinDivert's own MinGW recipe
+# (mingw-build.sh: -Os, -nostdlib, entry WinDivertDllEntry, the same .def).
+# In the gcc build the custom memcpy/memmove of the patch are not compiled
+# (they live under _MSC_VER), so the issue #7 recursion cannot happen there:
+# copies are compiler builtins or msvcrt.dll imports.
+$UseMsvc = Test-Path (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe")
+if (-not $UseMsvc) {
+    $Gcc = $null
+    if ($MingwBin -and (Test-Path (Join-Path $MingwBin "gcc.exe"))) {
+        $Gcc = Join-Path $MingwBin "gcc.exe"
+    } elseif (Get-Command gcc -ErrorAction SilentlyContinue) {
+        $Gcc = (Get-Command gcc).Source
+    }
+    if (-not $Gcc) {
+        throw "Monkey setup: neither Visual Studio nor MinGW-w64 gcc found. Install one of them, pass -MingwBin <mingw64\bin>, or use -SkipMonkey."
+    }
+    $GccDir = Split-Path $Gcc -Parent
+    $env:PATH = "$GccDir;$env:PATH"
+    Write-Host "==> Building the renamed WinDivert.dll with MinGW ($Gcc)" -ForegroundColor Cyan
+    $WdObj = Join-Path $WDSrc "dll\windivert.o"
+    $WdOut = Join-Path $WDSrc "install\MINGW\amd64"
+    New-Item -ItemType Directory -Path $WdOut -Force | Out-Null
+    $BuiltDll = Join-Path $WdOut "WinDivert.dll"
+    Push-Location $WDSrc
+    try {
+        & $Gcc -fno-ident -shared -Wall -Wno-pointer-to-int-cast -Wno-unknown-pragmas -Os -Iinclude/ -c dll/windivert.c -o $WdObj
+        if ($LASTEXITCODE -ne 0) { throw "Monkey setup: gcc failed to compile windivert.c." }
+        & $Gcc -fno-ident -shared -Os "-Wl,--enable-stdcall-fixup" "-Wl,--entry=WinDivertDllEntry" -o $BuiltDll $WdObj dll/windivert.def -nostdlib -lkernel32 -ladvapi32 -lmsvcrt
+        if ($LASTEXITCODE -ne 0) { throw "Monkey setup: gcc failed to link WinDivert.dll." }
+        & (Join-Path $GccDir "strip.exe") $BuiltDll
+    } finally {
+        Pop-Location
+    }
+    if (-not (Test-Path $BuiltDll)) { throw "Monkey setup: the renamed WinDivert.dll was not produced by the MinGW build." }
+    Copy-Item -Path $BuiltDll -Destination $MonkeyDll -Force
+} else {
+
 # Locate MSBuild via vswhere (ships with every VS 2017+ install):
 # msbuild is not on PATH on GitHub runners or plain dev machines.
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -318,6 +360,7 @@ if ($LASTEXITCODE -ne 0) { throw "Monkey setup: MSBuild failed for the renamed W
 $BuiltDll = Join-Path $BuildOut "WinDivert.dll"
 if (-not (Test-Path $BuiltDll)) { throw "Monkey setup: the renamed WinDivert.dll was not produced by the build." }
 Copy-Item -Path $BuiltDll -Destination $MonkeyDll -Force
+} # end of the MSVC build
 
 # Sanity check: the built DLL must carry the renamed service name
 # (UTF-16LE "Monkey") - if the patch silently failed to change the
@@ -334,6 +377,7 @@ $dllAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllByt
 if ($dllAscii.Contains('.msvcjmc')) {
     throw "Monkey setup: the built DLL contains a .msvcjmc section - it was built against the Debug CRT (issue #7)."
 }
+if ($UseMsvc) {
 # Functional tripwire (issue #7, second round): the .msvcjmc check above
 # only proves the DLL does not link the Debug CRT - it did NOT catch
 # the v143 compiler replacing the custom memcpy/memmove byte loops with
@@ -384,14 +428,22 @@ if ($testProc.ExitCode -ne 0) {
     throw ("Monkey setup: memmove/memcpy tripwire test failed (exit code {0}) - the renamed DLL's copy functions recurse (issue #7)." -f $testProc.ExitCode)
 }
 Write-Host "    [+] memmove/memcpy tripwire test passed" -ForegroundColor Green
+} # end of the MSVC-only tripwire
 
 # Smoke check (issue #7): the mirrored engines must at least start with
 # the renamed DLL. This proves the DLL loads and the process runs; it
 # does NOT prove WinDivertOpen works (a live start on a real machine is
 # the gate for that). Any NTSTATUS crash code (negative exit code)
 # fails the build.
+# The engines carry a requireAdministrator manifest: without elevation
+# (a local non-admin build) the smoke check cannot run and is skipped
+# with a warning; CI runners are elevated and always run it.
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $IsAdmin) {
+    Write-Warning "Monkey setup: smoke check skipped - running winws needs administrator rights."
+}
 foreach ($exe in @((Join-Path $MonkeyDir "winws2.exe"), (Join-Path $MonkeyDir "winws.exe"))) {
-    if (Test-Path $exe) {
+    if ($IsAdmin -and (Test-Path $exe)) {
         # NOTE: use -Wait, not a manual WaitForExit() + ExitCode read.
         # Without -Wait, Start-Process -PassThru returns a Process whose
         # ExitCode is $null, and `$null -lt 0` is $true in PowerShell -

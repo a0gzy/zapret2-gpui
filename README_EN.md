@@ -4,10 +4,12 @@
 
 # zapret2-gui
 
+> **Note:** this English page still describes the previous WebView version. The current native (egui) version, its features and screenshots are described in the [Russian README](README.md).
+
 <p align="center">
-  <a href="https://github.com/mqclass/zapret2-gui/releases/latest"><img src="https://img.shields.io/github/v/release/mqclass/zapret2-gui?style=flat&color=brightgreen&label=Latest%20Release" alt="Latest Release" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/releases"><img src="https://img.shields.io/github/downloads/mqclass/zapret2-gui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/stargazers"><img src="https://img.shields.io/github/stars/mqclass/zapret2-gui?style=flat&color=yellow&label=Stars" alt="Stars" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/releases/latest"><img src="https://img.shields.io/github/v/release/a0gzy/zapret2-egui?style=flat&color=brightgreen&label=Latest%20Release" alt="Latest Release" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/releases"><img src="https://img.shields.io/github/downloads/a0gzy/zapret2-egui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
+  <a href="https://github.com/a0gzy/zapret2-egui/stargazers"><img src="https://img.shields.io/github/stars/a0gzy/zapret2-egui?style=flat&color=yellow&label=Stars" alt="Stars" /></a>
 </p>
 
 A program for a free internet: no blocks, no throttling, and nobody else deciding what you may watch or read. YouTube, Discord and blocked sites open again, and the whole internet works the way it should. No VPN and no servers abroad: the bypass runs entirely on your own computer.
@@ -16,10 +18,10 @@ It exists out of plain frustration. The free internet was quietly turning into a
 
 Under the hood is the [zapret2](https://github.com/bol-van/zapret2) engine by bol-van, which fools DPI, the provider's system that inspects traffic and cuts connections to banned sites. The program archive weighs 17 megabytes, small enough to forward to a friend right in a messenger.
 
-[Download the latest version](https://github.com/mqclass/zapret2-gui/releases) · [Русский](README.md)
+[Download the latest version](https://github.com/a0gzy/zapret2-egui/releases) · [Русский](README.md)
 
 <p align="center">
-  <img src="assets/screenshot.png" width="860" alt="zapret2-gui main window" />
+  <img src="docs/screenshots/home.png" width="860" alt="zapret2 main window" />
 </p>
 
 > **A word about fakes.** The program is distributed only here, on GitHub, and project news is published only in the official Telegram channel [«Незапретка»](https://t.me/zapret2_gui). The project has no YouTube pages and no mirrors on file-sharing sites. If zapret2-gui is offered to you anywhere else, that is not us, and anything could be inside.
@@ -44,7 +46,7 @@ Everything on this list is already in the current version.
 
 You need Windows 10 or 11, 64-bit.
 
-1. Download the `zapret2-v<version>-windows-x64.zip` archive from the [releases page](https://github.com/mqclass/zapret2-gui/releases) and unpack it into any folder.
+1. Download the `zapret2-v<version>-windows-x64.zip` archive from the [releases page](https://github.com/a0gzy/zapret2-egui/releases) and unpack it into any folder.
 2. Run `zapret2.exe`. The program will ask for administrator rights: they are needed by the driver that wraps traffic into the bypass.
 3. Press "Enable bypass" and answer what you want to unblock. That's all.
 

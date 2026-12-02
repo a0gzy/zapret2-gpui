@@ -167,7 +167,14 @@ impl AppsPage {
             .iter()
             .map(|a| (a.name.clone(), app_split::normalize_app_path(&a.path)))
             .filter(|(_, path)| !draft.apps.contains(path))
-            .filter(|(_, path)| self.show_system || !path.starts_with(&windir))
+            // Screenshots for the README must not show the user's own programs.
+            .filter(|(_, path)| {
+                if shared.screenshot_mode {
+                    path.starts_with(&windir)
+                } else {
+                    self.show_system || !path.starts_with(&windir)
+                }
+            })
             .filter(|(name, path)| filter.is_empty() || name.to_lowercase().contains(&filter) || path.contains(&filter))
             .collect();
         let mut want_icons: Vec<String> = selected.clone();

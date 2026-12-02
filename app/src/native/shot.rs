@@ -45,6 +45,15 @@ impl Tour {
         self.index == Page::ALL.len() + 1
     }
 
+    /// How long a page gets to load before its screenshot: the DNS page
+    /// waits for the adapter query, which goes through PowerShell.
+    fn settle_time(&self) -> Duration {
+        match self.page() {
+            Page::Network if !self.wants_dialog() && !self.wants_tune_demo() => Duration::from_secs(9),
+            _ => Duration::from_millis(2500),
+        }
+    }
+
     /// Drives the tour; returns the page to show this frame.
     pub fn step(&mut self, ctx: &egui::Context) -> Page {
         let shot = ctx.input(|i| {
@@ -62,7 +71,7 @@ impl Tour {
             if self.index > Page::ALL.len() + 1 {
                 std::process::exit(0);
             }
-        } else if !self.requested && self.since.elapsed() > Duration::from_millis(2500) {
+        } else if !self.requested && self.since.elapsed() > self.settle_time() {
             self.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
