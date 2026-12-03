@@ -1,4 +1,4 @@
-//! Small bridge between the egui frame loop and the tokio runtime.
+//! Small bridge between the UI frame loop and the tokio runtime.
 //!
 //! A [`Job`] is a single in-flight background operation owned by a page:
 //! the page starts it, renders a busy state while it runs and takes the
@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
-use eframe::egui;
+use super::repaint::Repaint;
 use tokio::runtime::Handle;
 
 use super::backend::Core;
@@ -18,7 +18,7 @@ use super::backend::Core;
 #[derive(Clone)]
 pub struct Rt {
     pub handle: Handle,
-    pub ctx: egui::Context,
+    pub ctx: Repaint,
     pub core: Arc<Core>,
 }
 

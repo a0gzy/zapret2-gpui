@@ -363,6 +363,7 @@ pub fn add_custom_dns(name: &str, primary: &str, secondary: &str) -> Result<DnsS
         name: name.to_string(),
         primary: primary.to_string(),
         secondary: secondary.to_string(),
+        doh_template: String::new(),
     };
     update_settings(|s| {
         // Cap at 10 custom entries to keep the list manageable.
@@ -454,4 +455,30 @@ mod tests {
             assert!(ns.starts_with('.'), "namespace should specify canonical suffix format");
         }
     }
+}
+
+/// Name of the custom DNS entry that holds the smart DNS.
+pub const SMART_DNS_NAME: &str = "Смарт DNS";
+
+/// Saves the smart DNS as the custom entry [`SMART_DNS_NAME`] (replacing
+/// the previous one) and applies it. DNS-over-HTTPS is configured only on
+/// Windows.
+pub fn apply_smart_dns(primary: &str, secondary: &str, doh: &str) -> Result<DnsStatus, String> {
+    if !doh.trim().is_empty() {
+        return Err("DoH для смарт DNS настраивается только в Windows".into());
+    }
+    add_custom_dns(SMART_DNS_NAME, primary, secondary)?;
+    let new_id = update_settings(|s| {
+        let id = s
+            .custom_dns
+            .iter()
+            .rev()
+            .find(|e| e.name == SMART_DNS_NAME)
+            .map(|e| e.id.clone())?;
+        s.custom_dns.retain(|e| e.name != SMART_DNS_NAME || e.id == id);
+        Some(id)
+    })
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Не удалось сохранить смарт DNS".to_owned())?;
+    set_system_dns(&format!("custom:{new_id}"), None)
 }

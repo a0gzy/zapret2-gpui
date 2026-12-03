@@ -19,6 +19,8 @@ const CLASSIFIER_TARGETS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub struct DiagnosticsPage {
     custom_target: Option<String>,
+    /// How many grid chains the generator history already holds.
+    generator_tried: Option<usize>,
     ping_target: String,
     ping: Job<ProbeMetric>,
     ping_result: Option<ProbeMetric>,
@@ -103,6 +105,59 @@ impl DiagnosticsPage {
         );
     }
 
+    /// Settings of "Создать свой конфиг": how many chains one run tries
+    /// and whether chains from earlier runs are left out.
+    fn generator_options(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {
+        use crate::native::strategy_grid::History;
+        use crate::native::strategy_mix;
+        let core = shared.rt.core.clone();
+        // The history file changes only through a generator run or the
+        // reset below, so it is read once and again after either.
+        if running {
+            self.generator_tried = None;
+        }
+        let keys = strategy_mix::all_keys();
+        let total = keys.len();
+        let tried = *self.generator_tried.get_or_insert_with(|| {
+            let history = History::load();
+            keys.iter().filter(|key| history.tried.contains_key(*key)).count()
+        });
+        theme::divider(ui);
+        ui.label(theme::muted("Создание своего конфига").size(13.0));
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::faint("Вариантов за прогон"));
+                let limit = core.gen_limit.load(Ordering::SeqCst);
+                if let Some(next) = theme::segmented(
+                    ui,
+                    limit,
+                    &[(30, "30"), (60, "60"), (100, "100"), (500, "все")],
+                ) {
+                    core.gen_limit.store(next, Ordering::SeqCst);
+                }
+            });
+            let mut skip = core.gen_skip_tried.load(Ordering::SeqCst);
+            if theme::check(ui, &mut skip, RichText::new("Пропускать уже испробованные варианты").size(13.5))
+                .on_hover_text("Программа помнит, какие варианты уже проверялись на этом компьютере, и в следующий раз берёт новые.")
+                .changed()
+            {
+                core.gen_skip_tried.store(skip, Ordering::SeqCst);
+            }
+            ui.horizontal(|ui| {
+                ui.label(theme::faint(format!("Испробовано {tried} из {total} вариантов набора.")));
+                if tried > 0 && theme::link(ui, "Забыть историю").clicked() {
+                    match History::clear() {
+                        Ok(()) => {
+                            self.generator_tried = None;
+                            shared.ok("История проверенных вариантов очищена");
+                        }
+                        Err(error) => shared.err(format!("Не удалось очистить историю: {error}")),
+                    }
+                }
+            });
+        });
+    }
+
     fn autotune_card(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
         let core = shared.rt.core.clone();
         let tune = core.tune_state();
@@ -127,7 +182,7 @@ impl DiagnosticsPage {
                         shared.start_autotune();
                     }
                     if theme::button_enabled(ui, !busy, "Создать свой конфиг")
-                        .on_hover_text("Собрать и проверить новые конфиги zapret2 из разных техник обхода (около 4 минут)")
+                        .on_hover_text("Собрать и проверить новые конфиги zapret2 по набору техник из blockcheck2. Примерно 5 секунд на вариант, настройки ниже.")
                         .clicked()
                     {
                         shared.start_generator();
@@ -166,6 +221,7 @@ impl DiagnosticsPage {
                 }
             });
             ui.label(theme::faint("Если указан, стратегия должна открывать и его. Подходит адрес сайта без https://."));
+            self.generator_options(ui, shared, tune.running);
             if !tune.running && !tune.results.is_empty() {
                 if let Some(winner) = tune.winner() {
                     ui.label(theme::faint(format!(

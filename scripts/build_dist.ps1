@@ -18,10 +18,13 @@
 # Toolchain: MSVC when Visual Studio is installed, otherwise the GNU Rust
 # toolchain with MinGW-w64 from -MingwBin.
 #
-# Usage:  powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1
+# Usage:  powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1 [-OutDir <folder>]
 # ==============================================================================
 param(
-    [string]$MingwBin = "C:\Temp\zapret2-egui-toolchain\mingw64\bin"
+    [string]$MingwBin = "C:\Temp\zapret2-egui-toolchain\mingw64\bin",
+    # Where the package goes (default: dist\). Use another folder when the
+    # program is running from dist\zapret2: its files are in use.
+    [string]$OutDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +34,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Manifest = Join-Path $Root "app\Cargo.toml"
 $Release = Join-Path $Root "app\target\release"
-$Dist = Join-Path $Root "dist"
+$Dist = if ($OutDir) { $OutDir } else { Join-Path $Root "dist" }
 $Version = (Select-String -Path $Manifest -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $Name = "zapret2-v$Version-win64"
 
@@ -96,7 +99,15 @@ Invoke-Cargo @("--bin", "zapret2", "--bin", "zapret2-svc")
 # 4. Portable folder.
 New-Item -ItemType Directory -Path $Dist -Force | Out-Null
 $Stage = Join-Path $Dist "zapret2"
-if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
+if (Test-Path $Stage) {
+    # A program started from the stage folder keeps its exe files open.
+    # Check before deleting: a half-removed folder breaks that program.
+    foreach ($Exe in Get-ChildItem $Stage -Recurse -File -Filter *.exe) {
+        try { [IO.File]::Open($Exe.FullName, "Open", "ReadWrite", "None").Dispose() }
+        catch { throw "$($Exe.FullName) is in use: close the program started from $Stage or pass -OutDir <folder>" }
+    }
+    Remove-Item $Stage -Recurse -Force
+}
 New-Item -ItemType Directory -Path $Stage | Out-Null
 Copy-Item (Join-Path $Release "zapret2.exe") (Join-Path $Stage "zapret2.exe")
 Copy-Item (Join-Path $Release "zapret2-svc.exe") (Join-Path $Stage "zapret2-svc.exe")

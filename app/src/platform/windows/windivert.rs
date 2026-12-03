@@ -239,6 +239,7 @@ pub fn check_windivert_driver_with_mode(monkey_mode: bool) -> WindivertDriverSta
         service_path_exists,
         expected_path: expected_path.map(|p| p.to_string_lossy().to_string()),
         expected_file_exists,
+        service_running: service_exists && is_service_running(label),
         driver_label: label,
     })
 }

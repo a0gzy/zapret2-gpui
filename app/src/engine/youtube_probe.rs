@@ -748,6 +748,12 @@ pub async fn run_youtube_throttle_check() -> YoutubeCheckResult {
 
     // Sequential on purpose: parallel downloads would distort each
     // other's throughput and the verdicts with it.
+    // The address of the server-driven stream answers 403 to a plain
+    // request: sampling it would only produce a false "unreachable".
+    page_urls.retain(|url| !is_sabr_url(url));
+    if page_urls.is_empty() {
+        return result;
+    }
     let probed_urls = unique_node_urls(&page_urls);
     let mut nodes: Vec<YoutubeNodeProbe> = Vec::new();
     for (_, url) in &probed_urls {
@@ -1357,5 +1363,260 @@ mod tests {
         let result: YoutubeCheckResult = serde_json::from_str(old).unwrap();
         assert_eq!(result.outcome, NodeVerdict::Mixed);
         assert!(result.substitution.is_empty());
+    }
+}
+
+// ----------------------------------------------------------------------
+// Video speed
+// ----------------------------------------------------------------------
+
+/// Nodes measured for one speed figure when direct video links exist.
+const SPEED_NODES: usize = 3;
+/// Sample read from a video node with a direct link.
+const SPEED_SAMPLE_BYTES: u64 = 4 * 1024 * 1024;
+const SPEED_BUDGET: Duration = Duration::from_secs(45);
+
+/// Where a speed figure was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedSource {
+    /// A video server, through a direct `videoplayback` link.
+    VideoNode,
+    /// The YouTube site itself: its player script.
+    Site,
+}
+
+/// What the YouTube speed check found.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoSpeed {
+    /// Throughput in Mbit/s, counted from the first body byte.
+    pub mbps: f64,
+    pub bytes: u64,
+    pub source: SpeedSource,
+    /// Video server named by the watch page, when it named one.
+    pub node: Option<String>,
+    /// Whether that server answered, and how fast.
+    pub node_ok: bool,
+    pub node_ms: Option<u64>,
+}
+
+/// True for the address of the server-driven stream (SABR). The player
+/// talks to it with its own binary protocol; a plain request gets 403,
+/// so it cannot be sampled and must not be judged as a dead node.
+pub fn is_sabr_url(url: &str) -> bool {
+    url.split(['?', '&']).any(|part| part == "sabr=1")
+}
+
+/// Path of the player script named by a watch page, e.g.
+/// `/s/player/21c1f4b5/player_es6.vflset/ru_RU/base.js`.
+pub fn extract_player_js_path(html: &str) -> Option<String> {
+    let start = html.find("\"jsUrl\":\"")? + "\"jsUrl\":\"".len();
+    let path: String = html[start..].chars().take_while(|c| *c != '"').collect();
+    let path = path.replace("\\/", "/");
+    let safe = path.starts_with("/s/player/")
+        && path.ends_with(".js")
+        && path.len() <= 200
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    safe.then_some(path)
+}
+
+/// One watch page as text. `None` on any failure.
+async fn fetch_watch_html(client: &reqwest::Client, video_id: &str, deadline: Instant) -> Option<String> {
+    let url = format!("https://www.youtube.com/watch?v={}", video_id);
+    let fetch = async {
+        let resp = client
+            .get(&url)
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.text().await.ok()
+    };
+    tokio::time::timeout(remaining_until(deadline), fetch).await.ok()?
+}
+
+/// Reads up to `cap` bytes of a response body and returns the bytes read
+/// and the seconds since the first one arrived.
+async fn timed_read(resp: &mut reqwest::Response, cap: u64, limit: Instant) -> (u64, f64) {
+    let mut bytes: u64 = 0;
+    let mut first_byte: Option<Instant> = None;
+    while bytes < cap && Instant::now() < limit {
+        match tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                first_byte.get_or_insert_with(Instant::now);
+                bytes += chunk.len() as u64;
+            }
+            // End of body, a read error or 5 s of silence: judge what came.
+            _ => break,
+        }
+    }
+    (bytes, first_byte.map_or(0.0, |at| at.elapsed().as_secs_f64()))
+}
+
+fn mbps_of(bytes: u64, seconds: f64) -> f64 {
+    // The first chunk arrives with the clock at zero; without a few
+    // milliseconds on it the division says nothing.
+    if seconds > 0.005 {
+        bytes as f64 * 8.0 / seconds / 1_000_000.0
+    } else {
+        0.0
+    }
+}
+
+/// How fast YouTube delivers data through the current state of the
+/// bypass.
+///
+/// YouTube moved the web player to a server-driven stream: a watch page
+/// no longer lists direct links to the video files, and the one address
+/// it gives answers 403 to anything but the player's own protocol. So
+/// the check does what still can be done honestly:
+///
+/// - where a page does carry direct links, a few megabytes are read from
+///   the video servers themselves;
+/// - otherwise the throughput is measured on the site's player script
+///   (about 2.8 MB from `www.youtube.com`, which the provider treats like
+///   the rest of YouTube), and the video server named by the page is
+///   asked for an empty reply to see that it is reachable.
+pub async fn measure_video_speed() -> Result<VideoSpeed, String> {
+    let client = probe_client();
+    let deadline = Instant::now() + SPEED_BUDGET;
+
+    let mut html = None;
+    for video_id in TEST_VIDEO_IDS {
+        if let Some(page) = fetch_watch_html(client, video_id, deadline).await {
+            html = Some(page);
+            break;
+        }
+    }
+    let Some(html) = html else {
+        return Err(
+            "YouTube не открылся: страница видео не загрузилась. Включите обход или смените стратегию."
+                .to_owned(),
+        );
+    };
+    let urls = extract_videoplayback_urls(&html);
+    let node = urls.iter().find_map(|url| url_host(url)).filter(|h| is_googlevideo_node_host(h));
+
+    // Reachability of the video server the page points at.
+    let (node_ok, node_ms) = match &node {
+        Some(host) => {
+            let started = Instant::now();
+            let request = client.get(format!("https://{host}/generate_204")).send();
+            match tokio::time::timeout(Duration::from_secs(8).min(remaining_until(deadline)), request).await {
+                Ok(Ok(resp)) if resp.status().as_u16() == 204 || resp.status().is_success() => {
+                    (true, Some(started.elapsed().as_millis() as u64))
+                }
+                _ => (false, None),
+            }
+        }
+        None => (false, None),
+    };
+
+    // Direct links, where a page still has them.
+    let direct: Vec<String> = urls.iter().filter(|url| !is_sabr_url(url)).cloned().collect();
+    let mut best: Option<(f64, u64)> = None;
+    for (_, url) in unique_node_urls(&direct).into_iter().take(SPEED_NODES) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let limit = (Instant::now() + Duration::from_secs(12)).min(deadline);
+        let send = client
+            .get(&url)
+            .header("Range", format!("bytes=0-{}", SPEED_SAMPLE_BYTES - 1))
+            .send();
+        let Ok(Ok(mut resp)) = tokio::time::timeout(remaining_until(limit), send).await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let (bytes, seconds) = timed_read(&mut resp, SPEED_SAMPLE_BYTES, limit).await;
+        let mbps = mbps_of(bytes, seconds);
+        if bytes >= MIN_SAMPLE_BYTES && best.is_none_or(|(known, _)| mbps > known) {
+            best = Some((mbps, bytes));
+        }
+    }
+    if let Some((mbps, bytes)) = best {
+        return Ok(VideoSpeed {
+            mbps,
+            bytes,
+            source: SpeedSource::VideoNode,
+            node,
+            node_ok: true,
+            node_ms,
+        });
+    }
+
+    // The site's player script.
+    let Some(path) = extract_player_js_path(&html) else {
+        return Err(
+            "YouTube открылся, но не отдал ни ссылок на видео, ни файла плеера: измерить скорость нечем."
+                .to_owned(),
+        );
+    };
+    let limit = (Instant::now() + Duration::from_secs(20)).min(deadline);
+    let send = client.get(format!("https://www.youtube.com{path}")).send();
+    let mut resp = match tokio::time::timeout(remaining_until(limit), send).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        _ => {
+            return Err(
+                "Страница YouTube открылась, но файл плеера не скачался: соединение обрывается на больших данных."
+                    .to_owned(),
+            )
+        }
+    };
+    let (bytes, seconds) = timed_read(&mut resp, 16 * 1024 * 1024, limit).await;
+    if bytes < MIN_SAMPLE_BYTES {
+        return Err(
+            "Страница YouTube открылась, но файл плеера не скачался: соединение обрывается на больших данных."
+                .to_owned(),
+        );
+    }
+    Ok(VideoSpeed {
+        mbps: mbps_of(bytes, seconds),
+        bytes,
+        source: SpeedSource::Site,
+        node,
+        node_ok,
+        node_ms,
+    })
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn sabr_addresses_are_recognised() {
+        assert!(is_sabr_url("https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1&sabr=1&rqh=1"));
+        assert!(!is_sabr_url("https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1&itag=18"));
+        // Only the exact parameter counts.
+        assert!(!is_sabr_url("https://rr2---sn-abc.googlevideo.com/videoplayback?xsabr=1&sabr=10"));
+    }
+
+    #[test]
+    fn player_script_path_is_extracted_and_checked() {
+        let html = r#"..."jsUrl":"/s/player/21c1f4b5/player_es6.vflset/ru_RU/base.js","cssUrl":"x"..."#;
+        assert_eq!(
+            extract_player_js_path(html).as_deref(),
+            Some("/s/player/21c1f4b5/player_es6.vflset/ru_RU/base.js")
+        );
+        let escaped = r#""jsUrl":"\/s\/player\/abc\/base.js""#;
+        assert_eq!(extract_player_js_path(escaped).as_deref(), Some("/s/player/abc/base.js"));
+        // Anything that is not a plain player path is refused.
+        assert_eq!(extract_player_js_path(r#""jsUrl":"//evil.example/s/player/x.js""#), None);
+        assert_eq!(extract_player_js_path(r#""jsUrl":"/s/player/../../x.js?y=1""#), None);
+        assert_eq!(extract_player_js_path("no player here"), None);
+    }
+
+    #[test]
+    fn throughput_needs_a_measurable_interval() {
+        assert_eq!(mbps_of(1_000_000, 0.0), 0.0);
+        assert!((mbps_of(1_000_000, 1.0) - 8.0).abs() < 1e-9);
     }
 }

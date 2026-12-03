@@ -71,6 +71,9 @@ pub struct CustomDnsEntry {
     /// Secondary IPv4 address (may be empty).
     #[serde(default)]
     pub secondary: String,
+    /// DNS-over-HTTPS template for these addresses (empty = plain DNS).
+    #[serde(default)]
+    pub doh_template: String,
 }
 
 /// One detector measurement for a googlevideo node host (feature
@@ -433,6 +436,14 @@ pub fn update_settings<R>(f: impl FnOnce(&mut AppSettings) -> R) -> Result<R, St
     let result = f(&mut settings);
     save_settings(settings)?;
     Ok(result)
+}
+
+/// Folder that holds the settings file and other per-install state.
+pub(crate) fn config_dir() -> PathBuf {
+    get_settings_file_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("configs"))
 }
 
 fn get_settings_file_path() -> PathBuf {

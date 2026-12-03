@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui;
+use super::repaint::Repaint;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
@@ -102,7 +102,7 @@ pub struct WatchdogView {
 }
 
 pub struct Core {
-    pub(super) ctx: egui::Context,
+    pub(super) ctx: Repaint,
     client: tokio::sync::Mutex<Option<Arc<SvcClient>>>,
     pub diag: Arc<DiagnosticsService>,
     snap: RwLock<Snapshot>,
@@ -111,6 +111,10 @@ pub struct Core {
     pub(super) tune: Mutex<TuneState>,
     pub(super) tune_cancel: AtomicBool,
     pub tune_fast: AtomicBool,
+    /// Config generator: how many chains one run tries.
+    pub gen_limit: std::sync::atomic::AtomicUsize,
+    /// Config generator: leave out chains already tried on this machine.
+    pub gen_skip_tried: AtomicBool,
     classifier_lock: tokio::sync::Mutex<()>,
     classifier_cancel: AtomicBool,
     classifier_stage: Mutex<Option<ClassifierStage>>,
@@ -123,7 +127,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(ctx: egui::Context) -> Arc<Self> {
+    pub fn new(ctx: Repaint) -> Arc<Self> {
         Arc::new(Self {
             ctx,
             client: tokio::sync::Mutex::new(None),
@@ -141,6 +145,8 @@ impl Core {
             tune: Mutex::new(TuneState::default()),
             tune_cancel: AtomicBool::new(false),
             tune_fast: AtomicBool::new(true),
+            gen_limit: std::sync::atomic::AtomicUsize::new(100),
+            gen_skip_tried: AtomicBool::new(true),
             classifier_lock: tokio::sync::Mutex::new(()),
             classifier_cancel: AtomicBool::new(false),
             classifier_stage: Mutex::new(None),

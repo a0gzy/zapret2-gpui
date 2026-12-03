@@ -75,6 +75,9 @@ pub struct CustomDnsEntry {
     /// Secondary IPv4 address (may be empty).
     #[serde(default)]
     pub secondary: String,
+    /// DNS-over-HTTPS template for these addresses (empty = plain DNS).
+    #[serde(default)]
+    pub doh_template: String,
 }
 
 /// One detector measurement for a googlevideo node host (feature

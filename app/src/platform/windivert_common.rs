@@ -183,6 +183,8 @@ pub struct DriverFacts {
     pub expected_path: Option<String>,
     /// Whether `WinDivert64.sys` exists at the expected path.
     pub expected_file_exists: bool,
+    /// Whether the driver is loaded right now (service state RUNNING).
+    pub service_running: bool,
     /// Driver name for user-facing messages: "WinDivert" or "Monkey".
     /// Defaults to "" (unknown) — callers always set it.
     pub driver_label: &'static str,
@@ -249,10 +251,18 @@ pub fn diagnose_driver(facts: &DriverFacts) -> WindivertDriverStatus {
         return status(
             "not_installed",
             format!(
-                "Служба {} не зарегистрирована. Она создастся сама при первом запуске обхода.",
+                "Драйвер {} сейчас не загружен, это нормально: Windows загружает его при включении обхода и выгружает после выключения.",
                 label
             ),
         );
+    }
+    // A loaded driver works, whatever its registration says. WinDivert
+    // marks its own service for deletion right after starting it, so that
+    // the driver unloads with the last handle; Windows reports such a
+    // service as DISABLED for as long as the driver stays loaded. That is
+    // the normal picture while the bypass runs, not a fault.
+    if facts.service_running {
+        return status("ok", format!("Драйвер {} загружен и работает.", label));
     }
     if facts.service_start_type == Some(SERVICE_DISABLED) {
         return status(
@@ -319,8 +329,21 @@ mod tests {
             service_path_exists: true,
             expected_path: Some(r"C:\zapret2\WinDivert64.sys".into()),
             expected_file_exists: true,
+            service_running: false,
             driver_label: "WinDivert",
         }
+    }
+
+    #[test]
+    fn diagnose_loaded_driver_is_ok_even_when_marked_disabled() {
+        // WinDivert deletes its service right after starting it; Windows
+        // then reports the still-loaded driver as DISABLED.
+        let mut facts = base_facts();
+        facts.service_running = true;
+        facts.service_start_type = Some(SERVICE_DISABLED);
+        let status = diagnose_driver(&facts);
+        assert_eq!(status.state, "ok");
+        assert!(status.message.contains("работает"));
     }
 
     #[test]

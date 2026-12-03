@@ -523,6 +523,7 @@ pub fn add_custom_dns(name: &str, primary: &str, secondary: &str) -> Result<DnsS
         name: name.to_string(),
         primary: primary.to_string(),
         secondary: secondary.to_string(),
+        doh_template: String::new(),
     };
     update_settings(|s| {
         // Cap at 10 custom entries to keep the list manageable.
@@ -633,6 +634,295 @@ pub fn set_system_dns(provider_id: &str, scope: Option<&str>) -> Result<DnsStatu
     });
 
     get_dns_status()
+}
+
+// ----------------------------------------------------------------------
+// Smart DNS (with optional DNS-over-HTTPS)
+// ----------------------------------------------------------------------
+
+/// Name of the custom DNS entry that holds the smart DNS.
+pub const SMART_DNS_NAME: &str = "Смарт DNS";
+
+/// Addresses Windows already knows as DoH servers: their registration is
+/// never removed by us.
+const BUILTIN_DOH_ADDRESSES: [&str; 6] = [
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+];
+
+/// Checks a DoH address typed by the user and returns it in the form
+/// Windows takes as a template. The value ends up inside an elevated
+/// PowerShell script, so only plain URL characters are let through.
+pub fn normalize_doh_template(raw: &str) -> Result<String, String> {
+    let bad = || "Адрес DoH должен выглядеть как https://dns.example.com/dns-query".to_owned();
+    let raw = raw.trim();
+    let rest = match raw.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => rest,
+        Some(_) => return Err("Адрес DoH должен начинаться с https://".into()),
+        None => raw,
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/dns-query"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port {
+        if port.parse::<u16>().map_or(true, |p| p == 0) {
+            return Err(bad());
+        }
+    }
+    if !(is_valid_domain(host) || is_valid_ipv4(host)) {
+        return Err(bad());
+    }
+    let path = path.strip_suffix("{?dns}").unwrap_or(path);
+    let path_ok = path.len() <= 120
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~'));
+    if !path_ok {
+        return Err(bad());
+    }
+    Ok(format!("https://{}{}", authority.to_lowercase(), path))
+}
+
+/// Host part of a template produced by [`normalize_doh_template`].
+fn doh_host(template: &str) -> &str {
+    let rest = template.strip_prefix("https://").unwrap_or(template);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority.rsplit_once(':').map_or(authority, |(host, _)| host)
+}
+
+/// First IPv4 address of a host, through the system resolver.
+fn resolve_ipv4(host: &str) -> Option<String> {
+    use std::net::ToSocketAddrs;
+    if is_valid_ipv4(host) {
+        return Some(host.to_owned());
+    }
+    (host, 443)
+        .to_socket_addrs()
+        .ok()?
+        .find(|addr| addr.is_ipv4())
+        .map(|addr| addr.ip().to_string())
+}
+
+/// Tells Windows that `ip` speaks DoH at `template` and that queries to it
+/// must always go over HTTPS, with no fallback to plain DNS: a silent
+/// fallback would hand the queries back to the interception DoH is meant
+/// to avoid.
+fn register_doh(ip: &str, template: &str) -> Result<(), String> {
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         if (-not (Get-Command Add-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) {{ throw 'DOH_UNSUPPORTED' }}; \
+         Remove-DnsClientDohServerAddress -ServerAddress '{ip}' -ErrorAction SilentlyContinue; \
+         Add-DnsClientDohServerAddress -ServerAddress '{ip}' -DohTemplate '{template}' -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction Stop",
+        ip = escape_ps(ip),
+        template = escape_ps(template),
+    );
+    run_powershell(&script).map_err(|e| {
+        if e.contains("DOH_UNSUPPORTED") {
+            "DoH на уровне системы есть только в Windows 11. В Windows 10 укажите обычный IP-адрес без DoH.".to_owned()
+        } else {
+            format!("Не удалось включить DoH для {ip}: {e}")
+        }
+    })
+}
+
+/// Best-effort removal of a DoH registration made by [`register_doh`].
+fn unregister_doh(ip: &str) {
+    if BUILTIN_DOH_ADDRESSES.contains(&ip) || !is_valid_ipv4(ip) {
+        return;
+    }
+    let _ = run_powershell(&format!(
+        "Remove-DnsClientDohServerAddress -ServerAddress '{}' -ErrorAction SilentlyContinue",
+        escape_ps(ip)
+    ));
+}
+
+/// True when the system resolver answers through the DNS just applied.
+/// The name is one the smart hosts file never lists, and in split scope
+/// it is one of the names routed to the new servers.
+fn resolver_answers(split: bool) -> bool {
+    use std::net::ToSocketAddrs;
+    let name = if split { "ntc.party" } else { "example.com" };
+    (name, 443).to_socket_addrs().is_ok_and(|mut addrs| addrs.next().is_some())
+}
+
+/// Saves the smart DNS as the custom entry [`SMART_DNS_NAME`] (replacing
+/// the previous one) and applies it.
+///
+/// With a DoH address the servers are registered in Windows as DoH-only
+/// and the result is verified by a real lookup; when the lookup fails,
+/// the previous DNS is put back, so a dead DoH server cannot leave the
+/// machine without name resolution. Without `primary` the address is
+/// taken from the DoH host name.
+pub fn apply_smart_dns(primary: &str, secondary: &str, doh: &str) -> Result<DnsStatus, String> {
+    let template = if doh.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_doh_template(doh)?
+    };
+    let secondary = secondary.trim().to_owned();
+    let mut primary = primary.trim().to_owned();
+    if primary.is_empty() {
+        if template.is_empty() {
+            return Err("Укажите IP-адрес сервера или адрес DoH".into());
+        }
+        let host = doh_host(&template);
+        primary = resolve_ipv4(host).ok_or_else(|| {
+            format!("Не удалось узнать IP-адрес сервера {host}. Впишите IP-адрес вручную.")
+        })?;
+    }
+
+    let before = load_settings();
+    let old: Vec<crate::platform::settings::CustomDnsEntry> = before
+        .custom_dns
+        .iter()
+        .filter(|e| e.name == SMART_DNS_NAME)
+        .cloned()
+        .collect();
+    // Validates the addresses and appends the new entry.
+    add_custom_dns(SMART_DNS_NAME, &primary, &secondary)?;
+    let new_id = update_settings(|s| {
+        let id = s
+            .custom_dns
+            .iter()
+            .rev()
+            .find(|e| e.name == SMART_DNS_NAME)
+            .map(|e| e.id.clone())?;
+        s.custom_dns.retain(|e| e.name != SMART_DNS_NAME || e.id == id);
+        if let Some(entry) = s.custom_dns.iter_mut().find(|e| e.id == id) {
+            entry.doh_template = template.clone();
+        }
+        Some(id)
+    })
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Не удалось сохранить смарт DNS".to_owned())?;
+
+    let new_addresses: Vec<&str> = [primary.as_str(), secondary.as_str()]
+        .into_iter()
+        .filter(|ip| !ip.is_empty())
+        .collect();
+    let mut dns_changed = false;
+    let result: Result<DnsStatus, String> = (|| {
+        if !template.is_empty() {
+            for ip in &new_addresses {
+                register_doh(ip, &template)?;
+            }
+        }
+        let status = set_system_dns(&format!("custom:{new_id}"), None)?;
+        dns_changed = true;
+        if !template.is_empty() && !resolver_answers(status.dns_scope == "split") {
+            return Err(format!(
+                "DoH-сервер {template} не отвечает: имена сайтов через него не определяются. Прежний DNS возвращён."
+            ));
+        }
+        Ok(status)
+    })();
+
+    match result {
+        Ok(status) => {
+            // DoH registrations of the replaced entry that are not reused.
+            for entry in old.iter().filter(|e| !e.doh_template.is_empty()) {
+                for ip in [entry.primary.as_str(), entry.secondary.as_str()] {
+                    if !new_addresses.contains(&ip) {
+                        unregister_doh(ip);
+                    }
+                }
+            }
+            Ok(status)
+        }
+        Err(error) => {
+            // Back to the entries and the DNS found before the attempt.
+            if !template.is_empty() {
+                for ip in &new_addresses {
+                    let reused = old
+                        .iter()
+                        .any(|e| !e.doh_template.is_empty() && (e.primary == *ip || e.secondary == *ip));
+                    if !reused {
+                        unregister_doh(ip);
+                    }
+                }
+            }
+            let _ = update_settings(|s| {
+                s.custom_dns.retain(|e| e.id != new_id);
+                s.custom_dns.extend(old.iter().cloned());
+            });
+            for entry in old.iter().filter(|e| !e.doh_template.is_empty()) {
+                for ip in [entry.primary.as_str(), entry.secondary.as_str()] {
+                    if !ip.is_empty() {
+                        let _ = register_doh(ip, &entry.doh_template);
+                    }
+                }
+            }
+            if dns_changed {
+                let scope = match before.dns_scope {
+                    crate::platform::settings::DnsScope::Split => "split",
+                    crate::platform::settings::DnsScope::Full => "full",
+                };
+                let _ = set_system_dns(&before.dns_provider, Some(scope));
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod smart_dns_tests {
+    use super::*;
+
+    #[test]
+    fn doh_template_accepts_common_forms() {
+        assert_eq!(
+            normalize_doh_template(" https://DNS.Example.com/dns-query ").unwrap(),
+            "https://dns.example.com/dns-query"
+        );
+        // Scheme and path are optional when typing.
+        assert_eq!(
+            normalize_doh_template("dns.example.com").unwrap(),
+            "https://dns.example.com/dns-query"
+        );
+        assert_eq!(
+            normalize_doh_template("https://dns.example.com:8443/q/abc-1_2~x.y{?dns}").unwrap(),
+            "https://dns.example.com:8443/q/abc-1_2~x.y"
+        );
+        assert_eq!(
+            normalize_doh_template("https://1.2.3.4/dns-query").unwrap(),
+            "https://1.2.3.4/dns-query"
+        );
+    }
+
+    #[test]
+    fn doh_template_rejects_script_injection_and_junk() {
+        for bad in [
+            "http://dns.example.com/dns-query",
+            "https://dns.example.com/dns-query'; Remove-Item C:\\ -Recurse; '",
+            "https://dns.example.com/a b",
+            "https://dns.example.com/$(calc)",
+            "https://dns.example.com/`n",
+            "https://dns.example.com:0/dns-query",
+            "https://dns.example.com:99999/dns-query",
+            "https://exa mple.com/dns-query",
+            "https:///dns-query",
+            "https://dns.example.com/dns-query?x=\"1\"",
+            "",
+        ] {
+            assert!(normalize_doh_template(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn doh_host_is_extracted() {
+        assert_eq!(doh_host("https://dns.example.com/dns-query"), "dns.example.com");
+        assert_eq!(doh_host("https://dns.example.com:8443/q"), "dns.example.com");
+        assert_eq!(doh_host("https://1.2.3.4/dns-query"), "1.2.3.4");
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,10 @@
 //! Strategy auto-tune and the config generator.
 //!
+//! The generator takes its candidates from [`super::strategy_grid`] (the
+//! blockcheck2 parameter lists) and goes through the same two steps as
+//! auto-tune: a quick check of every chain, then the precise check of the
+//! best ones.
+//!
 //! Both cycles restart the engine on every candidate and measure real
 //! services through it, so connections drop while they run; the state
 //! the cycle found is restored at the end, also on cancel.
@@ -12,7 +17,6 @@
 //! - latency only breaks ties in coarse 250 ms buckets.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,9 +27,11 @@ use crate::platform::process::discover_strategies;
 use crate::platform::settings;
 
 use super::backend::{
-    engine_files_problem, fatal_probe_error, probe_error, score_of, screen_error, strategy_name,
-    Core, NoticeKind, BUSY_TEXT,
+    engine_files_problem, fatal_probe_error, now_epoch, probe_error, score_of, screen_error,
+    strategy_name, Core, NoticeKind, BUSY_TEXT,
 };
+use super::strategy_grid::History;
+use super::strategy_mix::{self, Recipe, Slot};
 
 /// zapret2 (winws2) candidates in priority order: proven presets first,
 /// the imported kinlay0 collection after them, the circular
@@ -81,6 +87,9 @@ const LATENCY_BUCKET_MS: u64 = 250;
 /// The generator launches variants through this winws2 preset id with
 /// replaced arguments, so the engine is always winws2.
 const GENERATOR_CARRIER: &str = "zapret2-ru-ultimate";
+/// A site that opens without any bypass: tells "no internet" apart from
+/// "this chain does not work" before results go into the history.
+const BASELINE_TARGET: &str = "ya.ru";
 
 /// Installed candidates in priority order for the current settings.
 pub fn candidates() -> Vec<String> {
@@ -123,8 +132,6 @@ pub enum TunePhase {
     #[default]
     Screen,
     Final,
-    Search,
-    Verify,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +300,11 @@ impl Core {
     pub fn cancel_autotune(&self) {
         self.tune_cancel.store(true, Ordering::SeqCst);
         self.ctx.request_repaint();
+    }
+
+    /// True between a cancel request and the end of the run.
+    pub fn tune_cancel_requested(&self) -> bool {
+        self.tune_cancel.load(Ordering::SeqCst)
     }
 
     fn tune_log(&self, level: LogLevel, text: impl Into<String>) {
@@ -781,6 +793,16 @@ impl Core {
         });
     }
 
+    /// Builds a config group by group.
+    ///
+    /// A working config is a mix: YouTube, the other blocked sites,
+    /// Discord and Discord voice each get their own chain (see
+    /// [`strategy_mix`]). The run starts from the flagship's chains, or
+    /// from the best chain each group has in the history, then goes
+    /// through the groups one at a time: every candidate of a group is
+    /// put into the config while the other groups keep their current
+    /// chain, and is measured on that group's own service. The best
+    /// chain stays. At the end the best combinations get the full check.
     async fn run_generator(&self) {
         if let Some(problem) = engine_files_problem() {
             self.tune.lock().error = Some(problem);
@@ -793,131 +815,268 @@ impl Core {
                 return;
             }
         };
+        let bin_dir = binaries.bin_dir.clone();
         let lists_dir = binaries
             .lists_dir
             .clone()
-            .unwrap_or_else(|| binaries.bin_dir.join("../lists"));
+            .unwrap_or_else(|| bin_dir.join("../lists"));
         let Some((was_running, original, _)) = self.cycle_origin().await else {
             self.tune.lock().error = Some(BUSY_TEXT.to_owned());
             return;
         };
         let custom = custom_target();
+        // The user's own site joins the general profile of the config,
+        // otherwise no chain would apply to it.
+        let extra: Vec<String> = custom.as_deref().and_then(domain_of).into_iter().collect();
         let max = if custom.is_some() { 8 } else { 6 };
-        let mut tested: Vec<Variant> = Vec::new();
-        let mut started_any = false;
+        let limit = self.gen_limit.load(Ordering::SeqCst).clamp(10, 500);
+        let skip_tried = self.gen_skip_tried.load(Ordering::SeqCst);
+        let mut history = History::load();
 
-        // Stage 1: every technique with the default fooling and repeats.
-        let stage1: Vec<Variant> = Technique::ALL
-            .iter()
-            .map(|t| Variant {
-                technique: *t,
-                fooling: Fooling::ALL[0],
-                repeats: 6,
-            })
-            .collect();
+        // With no connection at all every chain would fail and be
+        // remembered as tried, so such a run leaves the history alone.
+        let record = ok(self.diag.probe_custom(BASELINE_TARGET).await.status);
+        if !record {
+            self.tune_log(
+                LogLevel::Bad,
+                format!("{BASELINE_TARGET} не открылся: похоже, нет интернета. Результаты этого прогона не попадут в историю."),
+            );
+        }
+
+        // Starting point.
+        let mut recipe = Recipe::baseline();
+        let mut resumed = Vec::new();
+        for slot in Slot::ALL {
+            let best = history
+                .best(&strategy_mix::key(slot, &Vec::new()))
+                .map(|text| text.split(' ').map(str::to_owned).collect::<Vec<_>>())
+                .filter(|chain| !chain.is_empty() && strategy_mix::available(chain, &bin_dir));
+            if let Some(chain) = best {
+                if chain != *recipe.get(slot) {
+                    resumed.push(slot.label());
+                }
+                recipe.set(slot, chain);
+            }
+        }
+
+        // What each group tries in this run.
+        let mut plans: Vec<(Slot, Vec<strategy_mix::Chain>, usize)> = Vec::new();
+        for slot in Slot::ALL {
+            let all: Vec<strategy_mix::Chain> = strategy_mix::candidates(slot)
+                .into_iter()
+                .filter(|chain| strategy_mix::available(chain, &bin_dir))
+                .collect();
+            let fresh: Vec<strategy_mix::Chain> = all
+                .iter()
+                .filter(|chain| {
+                    !skip_tried || !history.tried.contains_key(&strategy_mix::key(slot, chain))
+                })
+                .filter(|chain| *chain != recipe.get(slot))
+                .take(strategy_mix::budget(slot, limit))
+                .cloned()
+                .collect();
+            let skipped = all.len().saturating_sub(fresh.len());
+            plans.push((slot, fresh, skipped));
+        }
+        let total: usize = plans.iter().map(|(_, list, _)| list.len() + 1).sum();
         self.tune_log(
             LogLevel::Info,
             format!(
-                "Шаг 1: {} техник обхода с обманом по TCP timestamp{}",
-                stage1.len(),
-                custom.as_deref().map_or_else(String::new, |c| format!(". Свой сайт: {c}"))
+                "Конфиг собирается по группам: YouTube, сайты, Discord, голос. Вариантов в этом прогоне: {total}{}{}",
+                if resumed.is_empty() {
+                    String::new()
+                } else {
+                    format!(". Продолжаем от лучших из прошлых прогонов: {}", resumed.join(", "))
+                },
+                custom
+                    .as_deref()
+                    .map_or_else(String::new, |c| format!(". Свой сайт: {c}"))
             ),
         );
-        let total_estimate = stage1.len() + 6 + 1;
-        for v in stage1 {
+
+        let mut tops: HashMap<Slot, Vec<strategy_mix::Chain>> = HashMap::new();
+        let mut done = 0usize;
+        let mut started_any = false;
+        let mut aborted = false;
+        let mut engine_worked = false;
+        let mut engine_failed: Vec<String> = Vec::new();
+
+        'groups: for (slot, list, skipped) in plans {
             if self.tune_cancelled() {
                 break;
             }
-            started_any = true;
-            self.test_variant(&v, tested.len() + 1, total_estimate, &binaries.bin_dir, &lists_dir, custom.as_deref(), max)
-                .await;
-            tested.push(v);
-        }
-
-        // Stage 2: the two best techniques with the other fooling methods.
-        let best_techniques: Vec<Technique> = {
-            let ranked = self.tune.lock().ranked();
-            let mut picked: Vec<Technique> = Vec::new();
-            for r in ranked.iter().filter(|r| r.score > 0 && r.engine_running) {
-                if let Some(v) = tested.iter().find(|v| v.id() == r.strategy_id) {
-                    if !picked.contains(&v.technique) {
-                        picked.push(v.technique);
+            self.tune_log(
+                LogLevel::Info,
+                format!(
+                    "Группа «{}»: вариантов {}{}",
+                    slot.label(),
+                    list.len(),
+                    if skip_tried && skipped > 0 {
+                        format!(", уже испробованных пропущено {skipped}")
+                    } else {
+                        String::new()
                     }
-                }
-                if picked.len() == 2 {
-                    break;
-                }
-            }
-            picked
-        };
-        if !self.tune_cancelled() && !best_techniques.is_empty() {
-            self.tune_log(LogLevel::Info, "Шаг 2: другие способы обмана DPI для лучших техник");
-            for technique in &best_techniques {
-                for fooling in &Fooling::ALL[1..] {
-                    if self.tune_cancelled() {
-                        break;
-                    }
-                    let v = Variant {
-                        technique: *technique,
-                        fooling: *fooling,
-                        repeats: 6,
-                    };
-                    self.test_variant(&v, tested.len() + 1, total_estimate, &binaries.bin_dir, &lists_dir, custom.as_deref(), max)
-                        .await;
-                    tested.push(v);
-                }
-            }
-        }
-
-        // Stage 3: the best variant with more fake repeats.
-        let best = self.tune.lock().winner();
-        if let (false, Some(best)) = (self.tune_cancelled(), best) {
-            if let Some(v) = tested.iter().find(|v| v.id() == best.strategy_id).copied() {
-                if best.score < max {
-                    self.tune_log(LogLevel::Info, "Шаг 3: лучший вариант с большим числом фейков");
-                    let v = Variant { repeats: 11, ..v };
-                    self.test_variant(&v, tested.len() + 1, total_estimate, &binaries.bin_dir, &lists_dir, custom.as_deref(), max)
-                        .await;
-                    tested.push(v);
-                }
-            }
-        }
-
-        // Verify: the top three get a second round, merged pessimistically.
-        if !self.tune_cancelled() {
-            let top: Vec<StrategyProbeResult> = self
-                .tune
-                .lock()
-                .ranked()
-                .into_iter()
-                .filter(|r| r.score > 0 && r.engine_running)
-                .take(3)
-                .collect();
-            if !top.is_empty() {
-                self.tune_log(LogLevel::Info, "Проверка: второй замер лучших вариантов");
-            }
-            for (i, first) in top.iter().enumerate() {
+                ),
+            );
+            // The current chain goes first: it is the mark to beat.
+            let current = recipe.get(slot).clone();
+            let mut passed: Vec<(strategy_mix::Chain, u64, usize)> = Vec::new();
+            for (order, chain) in std::iter::once(current).chain(list).enumerate() {
                 if self.tune_cancelled() {
-                    break;
+                    break 'groups;
                 }
-                let Some(args) = self
-                    .tune
-                    .lock()
-                    .generated_args(&first.strategy_id)
-                    .map(|g| g.args.clone())
-                else {
-                    continue;
+                let mut trial = recipe.clone();
+                trial.set(slot, chain.clone());
+                let label = format!("{}: {}", slot.label(), strategy_mix::label(&chain));
+                done += 1;
+                self.tune_progress(TunePhase::Screen, done, total.max(done), &label);
+                started_any = true;
+                let args = trial.build(&bin_dir, &lists_dir, &extra);
+                let measure = self.measure_slot(slot, args, custom.as_deref()).await;
+                let fatal = fatal_probe_error(measure.error.as_deref());
+                let good = measure.engine_running && measure.error.is_none() && ok(measure.status);
+                let line = match &measure.error {
+                    Some(error) => format!("{label}: {error}"),
+                    None => format!(
+                        "{label}: {}{}",
+                        status_word(measure.status),
+                        measure.ms.map_or_else(String::new, |ms| format!(" {ms} мс"))
+                    ),
                 };
-                self.tune_progress(TunePhase::Verify, i + 1, top.len(), &first.strategy_name);
-                let again = self
-                    .probe_once(&first.strategy_id, &first.strategy_name, &Launch::Args(args), custom.as_deref())
-                    .await;
-                let merged = merge(first.clone(), again);
-                self.tune_log(LogLevel::Info, describe(&merged, custom.as_deref(), max));
-                let mut tune = self.tune.lock();
-                if let Some(slot) = tune.results.iter_mut().find(|r| r.strategy_id == merged.strategy_id) {
-                    *slot = merged;
+                self.tune_log(if good { LogLevel::Good } else { LogLevel::Bad }, line);
+                self.tune.lock().screened.push(StrategyScreenResult {
+                    strategy_id: trial.id(),
+                    strategy_name: label,
+                    youtube_status: measure.status,
+                    youtube_ms: measure.ms,
+                    engine_running: measure.engine_running,
+                    error: measure.error.clone(),
+                    custom_status: None,
+                });
+                if let Some(message) = fatal {
+                    self.tune.lock().error = Some(message);
+                    aborted = true;
+                    break 'groups;
                 }
+                let key = strategy_mix::key(slot, &chain);
+                if measure.engine_running && measure.error.is_none() {
+                    engine_worked = true;
+                    if record {
+                        history.record(key, now_epoch(), good, measure.ms.filter(|_| good));
+                        let _ = history.save();
+                    }
+                } else {
+                    engine_failed.push(key);
+                }
+                if good {
+                    passed.push((chain, measure.ms.unwrap_or(u64::MAX), order));
+                }
+            }
+            // Coarse latency buckets: a noisy sample must not beat a
+            // more widely used chain that is just as fast.
+            passed.sort_by_key(|(_, ms, order)| (ms / LATENCY_BUCKET_MS, *order));
+            match passed.first() {
+                Some((best, ms, _)) => {
+                    self.tune_log(
+                        LogLevel::Good,
+                        format!(
+                            "Лучшее для группы «{}»: {} ({ms} мс)",
+                            slot.label(),
+                            strategy_mix::label(best)
+                        ),
+                    );
+                    recipe.set(slot, best.clone());
+                }
+                None => self.tune_log(
+                    LogLevel::Bad,
+                    format!(
+                        "Для группы «{}» ни один вариант не прошёл, остаётся прежняя цепочка",
+                        slot.label()
+                    ),
+                ),
+            }
+            tops.insert(slot, passed.into_iter().take(2).map(|(chain, _, _)| chain).collect());
+        }
+        // A chain the engine refuses to start with is tried as well, but
+        // only when the engine did start with other chains: otherwise the
+        // fault is not in the chains.
+        if record && engine_worked && !aborted {
+            for key in engine_failed {
+                history.record(key, now_epoch(), false, None);
+            }
+            let _ = history.save();
+        }
+
+        // The full check of the best combinations.
+        let mut finals: Vec<Recipe> = Vec::new();
+        if !aborted && !self.tune_cancelled() {
+            let pick = |slot: Slot| -> Vec<strategy_mix::Chain> {
+                match tops.get(&slot) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => vec![recipe.get(slot).clone()],
+                }
+            };
+            for youtube in pick(Slot::Youtube) {
+                for general in pick(Slot::General) {
+                    let mut combo = recipe.clone();
+                    combo.youtube = youtube.clone();
+                    combo.general = general;
+                    if !finals.contains(&combo) {
+                        finals.push(combo);
+                    }
+                }
+            }
+            finals.truncate(4);
+            self.tune_log(
+                LogLevel::Info,
+                format!(
+                    "Шаг 2: точная проверка {} сочетаний лучших цепочек, по {FINAL_ROUNDS} замера",
+                    finals.len()
+                ),
+            );
+        }
+        for (i, combo) in finals.iter().enumerate() {
+            if self.tune_cancelled() {
+                break;
+            }
+            let id = combo.id();
+            let label = combo.label();
+            let args = combo.build(&bin_dir, &lists_dir, &extra);
+            {
+                let mut tune = self.tune.lock();
+                let order = tune.priority.len();
+                tune.priority.insert(id.clone(), order);
+                tune.generated.push(GeneratedConfig {
+                    id: id.clone(),
+                    label: label.clone(),
+                    args: args.clone(),
+                });
+            }
+            self.tune_progress(TunePhase::Final, i + 1, finals.len(), &label);
+            started_any = true;
+            let res = self
+                .probe_rounds(&id, &label, &Launch::Args(args), custom.as_deref(), FINAL_ROUNDS)
+                .await;
+            let fatal = fatal_probe_error(res.error.as_deref());
+            let perfect = res.score == max && res.engine_running;
+            self.tune_log(
+                if perfect {
+                    LogLevel::Good
+                } else if res.score > 0 && res.engine_running {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Bad
+                },
+                describe(&res, custom.as_deref(), max),
+            );
+            self.tune.lock().results.push(res);
+            if let Some(message) = fatal {
+                self.tune.lock().error = Some(message);
+                break;
+            }
+            if perfect && self.tune_fast.load(Ordering::SeqCst) {
+                self.tune_log(LogLevel::Good, "Идеальный результат — дальше не проверяем");
+                break;
             }
         }
 
@@ -934,50 +1093,58 @@ impl Core {
         match winner {
             Some(w) => self.tune_log(
                 LogLevel::Good,
-                format!("Лучший конфиг: {} ({}/{max}). Сохраните его кнопкой ниже.", w.strategy_name, w.score),
+                format!("Лучший конфиг: {} ({}/{max}). Сохраните его кнопкой.", w.strategy_name, w.score),
             ),
-            None if !self.tune_cancelled() => {
-                self.tune_log(LogLevel::Bad, "Рабочего конфига не нашлось")
+            None if !self.tune_cancelled() && !aborted => {
+                self.tune_log(LogLevel::Bad, "Рабочего конфига в этом прогоне не нашлось")
             }
             None => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn test_variant(
-        &self,
-        v: &Variant,
-        index: usize,
-        total: usize,
-        bin_dir: &Path,
-        lists_dir: &Path,
-        custom: Option<&str>,
-        max: u32,
-    ) {
-        let label = v.label();
-        let args = v.build_args(bin_dir, lists_dir);
-        let id = v.id();
-        {
-            let mut tune = self.tune.lock();
-            let order = tune.priority.len();
-            tune.priority.insert(id.clone(), order);
-            tune.generated.push(GeneratedConfig {
-                id: id.clone(),
-                label: label.clone(),
-                args: args.clone(),
-            });
-        }
-        self.tune_progress(TunePhase::Search, index, total.max(index), &label);
-        let res = self.probe_once(&id, &label, &Launch::Args(args), custom).await;
-        let level = if res.score == max && res.engine_running {
-            LogLevel::Good
-        } else if res.score > 0 && res.engine_running {
-            LogLevel::Info
-        } else {
-            LogLevel::Bad
+    /// Starts the engine with a trial config and measures the service of
+    /// one group through it.
+    async fn measure_slot(&self, slot: Slot, args: Vec<String>, custom: Option<&str>) -> SlotMeasure {
+        let running = match self.launch_for_probe(&Launch::Args(args)).await {
+            Ok(running) => running,
+            Err(error) => {
+                return SlotMeasure {
+                    status: ProbeStatus::Blocked,
+                    ms: None,
+                    engine_running: false,
+                    error: Some(error),
+                }
+            }
         };
-        self.tune_log(level, describe(&res, custom, max));
-        self.tune.lock().results.push(res);
+        let (status, ms) = match slot {
+            Slot::Youtube => {
+                let m = self.diag.probe_youtube().await;
+                (m.status, m.latency_ms)
+            }
+            Slot::Discord => {
+                let m = self.diag.probe_discord().await;
+                (m.status, m.latency_ms)
+            }
+            Slot::Voice => {
+                let m = self.diag.probe_discord_voice().await;
+                (m.status, m.latency_ms)
+            }
+            // A site from the general profile, and the user's own one.
+            Slot::General => {
+                let (site, own) = tokio::join!(self.diag.probe_twitter(), self.probe_custom(custom));
+                match own {
+                    Some(own) => (worse(site.status, own.status), avg(site.latency_ms, own.latency_ms)),
+                    None => (site.status, site.latency_ms),
+                }
+            }
+        };
+        let (engine_running, error) = self.engine_held(running).await;
+        SlotMeasure {
+            status,
+            ms,
+            engine_running,
+            error,
+        }
     }
 }
 
@@ -1027,207 +1194,44 @@ fn merge(a: StrategyProbeResult, b: StrategyProbeResult) -> StrategyProbeResult 
 // Generated configs
 // ----------------------------------------------------------------------
 
-/// How the real ClientHello is cut after the fake packets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Technique {
-    SplitSeqovl,
-    Split,
-    Disorder,
-    FakedSplit,
-    FakedDisorder,
-    HostFakeSplit,
+/// Result of the quick check of one group.
+struct SlotMeasure {
+    status: ProbeStatus,
+    ms: Option<u64>,
+    engine_running: bool,
+    error: Option<String>,
 }
 
-impl Technique {
-    const ALL: [Technique; 6] = [
-        Technique::SplitSeqovl,
-        Technique::Split,
-        Technique::Disorder,
-        Technique::FakedSplit,
-        Technique::FakedDisorder,
-        Technique::HostFakeSplit,
-    ];
-
-    fn key(self) -> &'static str {
-        match self {
-            Technique::SplitSeqovl => "seqovl",
-            Technique::Split => "split",
-            Technique::Disorder => "disorder",
-            Technique::FakedSplit => "fakedsplit",
-            Technique::FakedDisorder => "fakeddisorder",
-            Technique::HostFakeSplit => "hostfakesplit",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Technique::SplitSeqovl => "multisplit + seqovl",
-            Technique::Split => "multisplit",
-            Technique::Disorder => "multidisorder",
-            Technique::FakedSplit => "fakedsplit",
-            Technique::FakedDisorder => "fakeddisorder",
-            Technique::HostFakeSplit => "hostfakesplit",
-        }
-    }
-
-    /// The `--lua-desync` that cuts the real packet. `blob` is the fake
-    /// payload, `seqovl` the overlap that suits the target group.
-    fn cut(self, blob: &str, seqovl: u32, fool: &str) -> String {
-        match self {
-            Technique::SplitSeqovl => {
-                format!("--lua-desync=multisplit:pos=2:seqovl={seqovl}:seqovl_pattern={blob}")
-            }
-            Technique::Split => "--lua-desync=multisplit:pos=2".to_owned(),
-            Technique::Disorder => "--lua-desync=multidisorder:pos=2,midsld".to_owned(),
-            Technique::FakedSplit => format!("--lua-desync=fakedsplit:pos=1:{fool}"),
-            Technique::FakedDisorder => format!("--lua-desync=fakeddisorder:pos=1:{fool}"),
-            Technique::HostFakeSplit => format!("--lua-desync=hostfakesplit:midhost=midsld:{fool}"),
-        }
-    }
+/// Host name out of what the user typed as their own site ("https://"
+/// and a path are tolerated). None when it is not a plain domain: the
+/// value goes into an engine argument.
+fn domain_of(target: &str) -> Option<String> {
+    let target = target.trim().to_lowercase();
+    let target = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))
+        .unwrap_or(&target);
+    let host = target.split(['/', ':', '?']).next().unwrap_or("");
+    let valid = host.contains('.')
+        && host.len() <= 253
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    valid.then(|| host.to_owned())
 }
 
-/// How the fake packets are made invisible to the real server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fooling {
-    Timestamp,
-    Md5,
-    BadSum,
-    AutoTtl,
-}
+#[cfg(test)]
+mod generator_tests {
+    use super::domain_of;
 
-impl Fooling {
-    const ALL: [Fooling; 4] = [Fooling::Timestamp, Fooling::Md5, Fooling::BadSum, Fooling::AutoTtl];
-
-    fn arg(self) -> &'static str {
-        match self {
-            Fooling::Timestamp => "tcp_ts=-600000",
-            Fooling::Md5 => "tcp_md5",
-            Fooling::BadSum => "badsum",
-            Fooling::AutoTtl => "ip_autottl=-2,3-20",
+    #[test]
+    fn own_site_is_reduced_to_a_domain() {
+        assert_eq!(domain_of(" https://RuTracker.org/forum/ ").as_deref(), Some("rutracker.org"));
+        assert_eq!(domain_of("example.com:8443").as_deref(), Some("example.com"));
+        assert_eq!(domain_of("sub.example.co.uk").as_deref(), Some("sub.example.co.uk"));
+        for bad in ["", "localhost", "exa mple.com", "a..b", "x.com,--new", "bad_host.com"] {
+            assert_eq!(domain_of(bad), None, "accepted: {bad}");
         }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Fooling::Timestamp => "ts",
-            Fooling::Md5 => "md5",
-            Fooling::BadSum => "badsum",
-            Fooling::AutoTtl => "ttl",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Fooling::Timestamp => "timestamp",
-            Fooling::Md5 => "md5",
-            Fooling::BadSum => "badsum",
-            Fooling::AutoTtl => "autottl",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Variant {
-    technique: Technique,
-    fooling: Fooling,
-    repeats: u32,
-}
-
-impl Variant {
-    fn id(&self) -> String {
-        format!("gen-{}-{}-r{}", self.technique.key(), self.fooling.key(), self.repeats)
-    }
-
-    fn label(&self) -> String {
-        format!(
-            "{} · {} · фейков {}",
-            self.technique.label(),
-            self.fooling.label(),
-            self.repeats
-        )
-    }
-
-    /// Full winws2 command line in the layout of zapret2 РФ Ultimate:
-    /// fixed QUIC and Discord voice sections, and the generated TCP chain
-    /// for YouTube, Discord, blocked sites and the IP-set fallback.
-    fn build_args(&self, bin_dir: &Path, lists_dir: &Path) -> Vec<String> {
-        let l = |file: &str| {
-            if bin_dir.join("lists").join(file).is_file() {
-                format!("lists/{file}")
-            } else {
-                lists_dir.join(file).to_string_lossy().replace('\\', "/")
-            }
-        };
-        let fool = self.fooling.arg();
-        let r = self.repeats;
-        let chain = |blob: &str, seqovl: u32| {
-            vec![
-                format!("--lua-desync=fake:blob={blob}:repeats={r}:{fool}"),
-                self.technique.cut(blob, seqovl, fool),
-            ]
-        };
-        let mut args: Vec<String> = vec![
-            "--wf-tcp-out=80,443,2053,2083,2087,2096,8443".into(),
-            "--wf-udp-out=443,19294-19344,50000-65535".into(),
-            "--lua-init=@zapret-lib.lua".into(),
-            "--lua-init=@zapret-antidpi.lua".into(),
-            "--blob=quic_google:@quic_initial_www_google_com.bin".into(),
-            "--blob=discord_udp:@ACTIVE_DISCORD_UDP.bin".into(),
-            "--blob=tls_google:@tls_clienthello_www_google_com.bin".into(),
-            "--blob=tls_max_ru:@tls_clienthello_max_ru.bin".into(),
-            // YouTube QUIC
-            "--new=quic_youtube".into(),
-            "--filter-udp=443".into(),
-            format!("--hostlist={}", l("list-general.txt")),
-            format!("--hostlist={}", l("list-general-user.txt")),
-            format!("--hostlist-exclude={}", l("list-exclude.txt")),
-            "--payload=quic_initial".into(),
-            "--lua-desync=fake:blob=quic_google:repeats=11".into(),
-            // Discord voice
-            "--new=discord_voice".into(),
-            "--filter-udp=19294-19344,50000-65535".into(),
-            "--payload=all".into(),
-            "--out-range=n1-n4".into(),
-            "--lua-desync=fake:blob=discord_udp:repeats=6".into(),
-            // Discord TCP
-            "--new=discord_media".into(),
-            "--filter-tcp=443,2053,2083,2087,2096,8443".into(),
-            format!(
-                "--hostlist-domains={}",
-                crate::engine::supervisor::Supervisor::DISCORD_MEDIA_DOMAINS
-            ),
-            "--payload=tls_client_hello".into(),
-            "--out-range=n1-n4".into(),
-        ];
-        args.extend(chain("tls_google", 681));
-        args.extend([
-            "--new=youtube".into(),
-            "--filter-tcp=443".into(),
-            format!("--hostlist={}", l("list-google.txt")),
-            "--payload=tls_client_hello".into(),
-            "--out-range=n1-n4".into(),
-        ]);
-        args.extend(chain("tls_google", 681));
-        args.extend([
-            "--new=general_https".into(),
-            "--filter-tcp=443".into(),
-            format!("--hostlist={}", l("list-general.txt")),
-            format!("--hostlist={}", l("list-general-user.txt")),
-            format!("--hostlist-exclude={}", l("list-exclude.txt")),
-            "--payload=tls_client_hello".into(),
-            "--out-range=n1-n4".into(),
-        ]);
-        args.extend(chain("tls_max_ru", 664));
-        args.extend([
-            "--new=ipset_fallback".into(),
-            "--filter-tcp=443,8443".into(),
-            format!("--ipset={}", l("ipset-all.txt")),
-            format!("--hostlist-exclude={}", l("list-exclude.txt")),
-            "--payload=tls_client_hello".into(),
-            "--out-range=n1-n4".into(),
-        ]);
-        args.extend(chain("tls_max_ru", 664));
-        args
     }
 }
 

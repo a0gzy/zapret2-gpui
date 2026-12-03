@@ -21,6 +21,7 @@ pub struct NetworkPage {
     split_domain: String,
     smart_primary: String,
     smart_secondary: String,
+    smart_doh: String,
     smart_loaded: bool,
     hosts: Option<SmartHostsStatus>,
     hosts_job: Job<Result<SmartHostsStatus, String>>,
@@ -52,6 +53,17 @@ impl NetworkPage {
                     self.dns = Some(status);
                     shared.ok("Настройки DNS применены");
                     shared.reload_settings();
+                    // Show what was actually saved (the IP may have come
+                    // from the DoH host name).
+                    if let Some(entry) = crate::platform::settings::load_settings()
+                        .custom_dns
+                        .into_iter()
+                        .find(|e| e.name == dns::SMART_DNS_NAME)
+                    {
+                        self.smart_primary = entry.primary;
+                        self.smart_secondary = entry.secondary;
+                        self.smart_doh = entry.doh_template;
+                    }
                 }
                 Err(error) => shared.err(error),
             }
@@ -96,21 +108,23 @@ impl NetworkPage {
 
     /// Smart DNS: a resolver that answers with working (proxy) addresses
     /// for services closed from the user's side. It is stored as a custom
-    /// DNS entry named [`SMART_DNS_NAME`] and applied like any provider.
+    /// DNS entry named [`dns::SMART_DNS_NAME`] and applied like any provider.
     fn smart_dns_card(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
         let saved = shared
             .settings
             .custom_dns
             .iter()
-            .find(|e| e.name == SMART_DNS_NAME)
+            .find(|e| e.name == dns::SMART_DNS_NAME)
             .cloned();
         if !self.smart_loaded {
             self.smart_loaded = true;
             if let Some(entry) = &saved {
                 self.smart_primary = entry.primary.clone();
                 self.smart_secondary = entry.secondary.clone();
+                self.smart_doh = entry.doh_template.clone();
             }
         }
+        let active_doh = saved.as_ref().is_some_and(|e| !e.doh_template.is_empty());
         let active = saved
             .as_ref()
             .is_some_and(|e| shared.settings.dns_provider == format!("custom:{}", e.id));
@@ -122,7 +136,7 @@ impl NetworkPage {
                 Some("DNS, который отдаёт рабочие адреса сервисов, закрытых для России с их стороны: ChatGPT, Spotify, Twitch и других. Обход zapret такое не лечит — тут помогает смарт DNS. Рабочие адреса часто меняются, свежие ищите в канале ниже."),
                 |ui| {
                     if active {
-                        theme::pill(ui, "АКТИВЕН", GOOD);
+                        theme::pill(ui, if active_doh { "АКТИВЕН · DoH" } else { "АКТИВЕН" }, GOOD);
                     }
                 },
             );
@@ -130,15 +144,31 @@ impl NetworkPage {
                 ui.label(theme::muted("Адреса").size(13.0));
                 theme::input(ui, &mut self.smart_primary, "Основной IP", 140.0);
                 theme::input(ui, &mut self.smart_secondary, "Запасной IP (необязательно)", 200.0);
-                let can = !busy && shared.elevated && !self.smart_primary.trim().is_empty();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::muted("DoH").size(13.0));
+                theme::input(
+                    ui,
+                    &mut self.smart_doh,
+                    "https://…/dns-query (необязательно)",
+                    352.0,
+                );
+                let has_address =
+                    !self.smart_primary.trim().is_empty() || !self.smart_doh.trim().is_empty();
+                let can = !busy && shared.elevated && has_address;
                 if theme::primary_enabled(ui, can, "Применить").clicked() {
                     let primary = self.smart_primary.trim().to_owned();
                     let secondary = self.smart_secondary.trim().to_owned();
+                    let doh = self.smart_doh.trim().to_owned();
                     self.applying = None;
-                    self.dns_apply
-                        .run_blocking(&shared.rt, move || apply_smart_dns(&primary, &secondary));
+                    self.dns_apply.run_blocking(&shared.rt, move || {
+                        dns::apply_smart_dns(&primary, &secondary, &doh)
+                    });
                 }
             });
+            ui.label(theme::faint(
+                "DoH шифрует запросы к смарт DNS, чтобы провайдер не подменял ответы. Работает в Windows 11. Если IP не указан, он берётся из адреса DoH. После применения программа проверяет, что сервер отвечает, и возвращает прежний DNS, если нет.",
+            ));
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::faint("Где взять рабочие адреса:"));
@@ -574,28 +604,4 @@ fn throttle_result(ui: &mut egui::Ui, result: &YoutubeCheckResult) {
     }
 }
 
-const SMART_DNS_NAME: &str = "Смарт DNS";
 const SMART_DNS_CHANNEL: &str = "https://t.me/Inter_net_Helper";
-
-/// Saves the smart DNS as a custom entry (replacing the previous one) and
-/// applies it. The new addresses are validated before the old entry goes.
-fn apply_smart_dns(primary: &str, secondary: &str) -> Result<DnsStatus, String> {
-    let old: Vec<String> = crate::platform::settings::load_settings()
-        .custom_dns
-        .iter()
-        .filter(|e| e.name == SMART_DNS_NAME)
-        .map(|e| e.id.clone())
-        .collect();
-    dns::add_custom_dns(SMART_DNS_NAME, primary, secondary)?;
-    let new_id = crate::platform::settings::load_settings()
-        .custom_dns
-        .iter()
-        .rev()
-        .find(|e| e.name == SMART_DNS_NAME)
-        .map(|e| e.id.clone())
-        .ok_or_else(|| "Не удалось сохранить смарт DNS".to_owned())?;
-    crate::platform::settings::update_settings(|s| {
-        s.custom_dns.retain(|e| e.id == new_id || !old.contains(&e.id));
-    })?;
-    dns::set_system_dns(&format!("custom:{new_id}"), None)
-}

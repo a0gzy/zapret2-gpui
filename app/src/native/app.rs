@@ -159,11 +159,15 @@ impl NativeApp {
         let accent = theme::parse_accent(settings.accent_color.as_deref());
         theme::apply(&cc.egui_ctx, accent);
 
-        let core = Core::new(cc.egui_ctx.clone());
+        let repaint = {
+            let ctx = cc.egui_ctx.clone();
+            super::repaint::Repaint::new(move || ctx.request_repaint())
+        };
+        let core = Core::new(repaint.clone());
         core.launch(handle, autostart_launch && tour.is_none(), tour.is_none());
         let rt = Rt {
             handle: handle.clone(),
-            ctx: cc.egui_ctx.clone(),
+            ctx: repaint,
             core,
         };
         #[cfg(windows)]

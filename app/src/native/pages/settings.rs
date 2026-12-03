@@ -222,7 +222,14 @@ impl SettingsPage {
                     "check_failed" => TEXT_2,
                     _ => WARN,
                 };
-                ui.label(RichText::new(&status.message).color(color).size(13.0));
+                // A running bypass holds the driver open: say so instead of
+                // "not loaded", which reads as a fault while it works.
+                let running = shared.snap.link.state() == crate::engine::SupervisorState::Running;
+                if running && status.state == "not_installed" {
+                    ui.label(RichText::new("Обход запущен, драйвер работает.").color(GOOD).size(13.0));
+                } else {
+                    ui.label(RichText::new(&status.message).color(color).size(13.0));
+                }
             }
         });
     }

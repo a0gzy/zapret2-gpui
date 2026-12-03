@@ -358,6 +358,17 @@ impl<S> tracing_subscriber::Layer<S> for BridgeLogLayer
 where
     S: tracing::Subscriber,
 {
+    /// Only the bridge library's own events. The subscriber is global, so
+    /// without this every dependency that logs through `tracing` (h2,
+    /// hyper-util, quinn) would land in the user's log as bridge output.
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        metadata.target().starts_with("tg_ws_proxy_rs")
+    }
+
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
@@ -472,6 +483,11 @@ pub struct TgProxyManager {
     /// Latest `tg://proxy?...` link reported by the bridge on bind.
     tg_link: Arc<RwLock<String>>,
     bridge_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Runtime owned by the running bridge. The library detaches its
+    /// per-client, pool and probe tasks (`tokio::spawn`) and relies on the
+    /// runtime going away to end them, so the bridge gets a runtime of its
+    /// own: shutting it down is what actually switches the bridge off.
+    bridge_rt: Arc<Mutex<Option<tokio::runtime::Runtime>>>,
     shutdown_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// Current MTProto secret, mirrored for log redaction (see BridgeLogLayer).
     log_redact: Arc<RwLock<String>>,
@@ -492,6 +508,7 @@ impl TgProxyManager {
             last_error: Arc::new(RwLock::new(None)),
             tg_link: Arc::new(RwLock::new(String::new())),
             bridge_task: Arc::new(Mutex::new(None)),
+            bridge_rt: Arc::new(Mutex::new(None)),
             shutdown_tx: Arc::new(Mutex::new(None)),
             log_redact: Arc::new(RwLock::new(String::new())),
             health: Arc::new(BridgeHealth::new()),
@@ -880,6 +897,14 @@ impl TgProxyManager {
         let link_ip = Self::link_ip_for(settings.tgproxy_lan, Self::detect_lan_ip());
         let config = Self::bridge_config(host, port, &secret, &settings.tgproxy_mode, &link_ip)?;
 
+        // Built before the state flips for the same reason (M2).
+        let bridge_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("tg-bridge")
+            .enable_all()
+            .build()
+            .map_err(|e| TgProxyError::Bridge(format!("cannot create the bridge runtime: {e}")))?;
+
         // Clear the old link BEFORE flipping the state: between the two
         // writes get_status could otherwise read Starting + the previous
         // run's link and advertise a dead secret for one poll.
@@ -897,6 +922,9 @@ impl TgProxyManager {
         *self.start_time.write() = Some(Instant::now());
 
         let this = self.clone();
+        let bridge_handle = bridge_rt.handle().clone();
+        // Replaces a runtime left over from a run that ended on its own.
+        Self::shutdown_runtime(self.bridge_rt.lock().replace(bridge_rt));
         let handle = tokio::spawn(async move {
             let tg_link = this.tg_link.clone();
             let state = this.state.clone();
@@ -910,7 +938,9 @@ impl TgProxyManager {
             let cb_supervisor = supervisor.clone();
             let cb_this = this.clone();
 
-            let result = tg_ws_proxy_rs::server::run_with_listen(
+            // The bridge itself runs on its own runtime (see `bridge_rt`);
+            // this task only waits for it and owns the state transition.
+            let bridge = bridge_handle.spawn(tg_ws_proxy_rs::server::run_with_listen(
                 config,
                 async move {
                     let _ = shutdown_rx.await;
@@ -933,8 +963,19 @@ impl TgProxyManager {
                         ),
                     );
                 },
-            )
-            .await;
+            ));
+            let result = match bridge.await {
+                Ok(run) => run.map_err(|e| e.to_string()),
+                Err(join) => Err(format!("bridge task failed: {join}")),
+            };
+            // The bridge ended on its own (a deliberate stop() shuts the
+            // runtime down itself): end the tasks it left behind, they must
+            // not keep relaying or logging for a bridge that is not there.
+            // Done while the state still says Starting/Running, so a new
+            // start() cannot have stored its runtime here yet.
+            if *state.read() != SupervisorState::Stopping {
+                Self::shutdown_runtime(this.bridge_rt.lock().take());
+            }
 
             // The task ended. A deliberate stop() owns the state transition
             // (it set Stopping before awaiting us); anything else is either
@@ -953,7 +994,7 @@ impl TgProxyManager {
                     }
                 }
                 Err(e) => {
-                    let msg = this.redact_secret(&format!("{e}"));
+                    let msg = this.redact_secret(&e);
                     supervisor.log("error", &format!("[tg-bridge] Мост завершён с ошибкой: {msg}"));
                     *last_error.write() = Some(msg);
                     let mut st = state.write();
@@ -1018,6 +1059,9 @@ impl TgProxyManager {
                 let _ = task.await;
             }
         }
+        // Ends everything the library left detached: client relays that
+        // were already connected, pool warm-up and refill, address probes.
+        Self::shutdown_runtime(self.bridge_rt.lock().take());
 
         *self.start_time.write() = None;
         *self.tg_link.write() = String::new();
@@ -1033,6 +1077,14 @@ impl TgProxyManager {
         }
         self.supervisor.log("info", "[tg-bridge] Мост остановлен");
         Ok(())
+    }
+
+    /// Shuts a bridge runtime down without blocking the caller (it is
+    /// called from async code, where dropping a runtime would panic).
+    fn shutdown_runtime(runtime: Option<tokio::runtime::Runtime>) {
+        if let Some(runtime) = runtime {
+            runtime.shutdown_background();
+        }
     }
 
     /// Installs the global tracing subscriber exactly once. Our app does

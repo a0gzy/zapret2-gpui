@@ -22,14 +22,17 @@ mod icons;
 mod jobs;
 mod pages;
 mod payload;
+mod repaint;
 mod shot;
+mod strategy_grid;
+mod strategy_mix;
 mod theme;
 mod tuning;
 mod window;
 
 // Stable paths for the UI modules: `crate::native::app`, ...
 mod native {
-    pub(crate) use super::{app, backend, icons, jobs, theme, window};
+    pub(crate) use super::{app, backend, icons, jobs, repaint, strategy_grid, strategy_mix, theme, window};
 }
 
 use eframe::egui;
@@ -92,7 +95,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("zapret2")
-            .with_inner_size([1120.0, 760.0])
+            // `--tour-tall`: a taller window, so long pages fit a tour shot.
+            .with_inner_size([1120.0, if tour.is_some() && args.iter().any(|a| a == "--tour-tall") { 1400.0 } else { 760.0 }])
             .with_min_inner_size([900.0, 600.0])
             .with_visible(!autostart || tour.is_some() || cfg!(not(windows)))
             .with_icon(icon),

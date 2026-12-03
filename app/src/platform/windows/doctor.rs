@@ -73,12 +73,32 @@ pub async fn run_auto_doctor(active_pid: Option<u32>, engine_running: bool) -> D
     //    blackhole traffic; the user should stop the bypass first and
     //    re-run the doctor.
     if engine_running {
-        let wd_msg = "Проверка драйвера пропущена: движок обхода запущен. Остановите обход и повторите диагностику для проверки WinDivert.".to_string();
+        // A running engine holds an open WinDivert handle, which is the
+        // proof that the driver works. Only the registration is read here
+        // (no repair), to flag a service that will break the next start.
+        let status = check_windivert_driver();
+        let (wd_status, wd_msg) = match status.state.as_str() {
+            "service_disabled" | "stale_path" | "driver_file_missing" => {
+                all_ok = false;
+                driver_failed = true;
+                (
+                    "warn",
+                    format!(
+                        "{} Обход сейчас работает; чтобы починить драйвер, выключите обход и запустите проверку ещё раз.",
+                        status.message
+                    ),
+                )
+            }
+            _ => (
+                "ok",
+                "Обход запущен, драйвер работает. Ремонт драйвера при включённом обходе не выполняется.".to_string(),
+            ),
+        };
         steps.push(DoctorStepResult {
             id: "windivert_reset".into(),
             title: "Драйвер WinDivert".into(),
             name: "Драйвер WinDivert".into(),
-            status: "warn".into(),
+            status: wd_status.into(),
             message: wd_msg.clone(),
             details: wd_msg,
         });

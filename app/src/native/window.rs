@@ -16,12 +16,18 @@ mod imp {
 
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-    use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+        WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE,
-        SW_RESTORE, SW_SHOW,
+        FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
     use crate::native::backend::NoticeKind;
@@ -64,33 +70,115 @@ mod imp {
     }
 
     /// Claims the per-session single-instance mutex. A second launch brings
-    /// the running window forward and exits. Retries briefly first: the
-    /// UAC relaunch starts the elevated copy while the old one is still
-    /// exiting.
+    /// the running window forward right away and exits.
+    ///
+    /// The retries cover two short races: the UAC relaunch starts the
+    /// elevated copy while the old one is still exiting, and a copy that
+    /// holds the mutex may not have created its window yet.
     pub fn claim_single_instance() -> bool {
         for _ in 0..15 {
-            let claimed = unsafe {
-                match CreateMutexW(None, false, w!("Local\\zapret2-egui-single-instance")) {
-                    Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
-                    Err(_) => true,
-                }
-            };
-            if claimed {
+            if try_claim_mutex() {
                 return true;
+            }
+            if let Some((window, pid)) = find_other_instance() {
+                activate(window);
+                // A live owner keeps the window: this launch is done. An
+                // owner that goes away right now was the copy being
+                // replaced, so try to take over from it.
+                if !exited_within(pid, Duration::from_millis(400)) {
+                    return false;
+                }
+                continue;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        false
+    }
+
+    fn try_claim_mutex() -> bool {
         unsafe {
-            if let Ok(existing) = FindWindowW(None, w!("zapret2")) {
-                if IsIconic(existing).as_bool() {
-                    let _ = ShowWindow(existing, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(existing, SW_SHOW);
+            match CreateMutexW(None, false, w!("Local\\zapret2-egui-single-instance")) {
+                Ok(handle) => {
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        // Kept open until the process exits.
+                        return true;
+                    }
+                    // Close our reference: an open handle would keep the
+                    // mutex alive after its owner exits and every later
+                    // attempt would see ERROR_ALREADY_EXISTS.
+                    let _ = CloseHandle(handle);
+                    false
                 }
-                let _ = SetForegroundWindow(existing);
+                Err(_) => true,
             }
         }
-        false
+    }
+
+    fn activate(window: HWND) {
+        unsafe {
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(window, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(window);
+        }
+    }
+
+    /// Finds the main window of another running copy: a top-level window
+    /// with our title that belongs to a process with our executable name.
+    /// The title alone is not enough: an Explorer window showing the
+    /// install folder is also titled "zapret2".
+    fn find_other_instance() -> Option<(HWND, u32)> {
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let own_name = exe_name(own_pid)?;
+        let mut after = HWND::default();
+        loop {
+            let found = unsafe {
+                FindWindowExW(HWND::default(), after, PCWSTR::null(), w!("zapret2"))
+            }
+            .ok()
+            .filter(|hwnd| !hwnd.is_invalid())?;
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(found, Some(&mut pid)) };
+            if pid != 0 && pid != own_pid && exe_name(pid).is_some_and(|name| name == own_name) {
+                return Some((found, pid));
+            }
+            after = found;
+        }
+    }
+
+    /// Lowercased executable file name of a process.
+    fn exe_name(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(handle);
+            ok.ok()?;
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            let name = path.rsplit(['\\', '/']).next()?.to_lowercase();
+            (!name.is_empty()).then_some(name)
+        }
+    }
+
+    /// True when the process ends within `timeout`. A process that cannot
+    /// be opened is treated as alive.
+    fn exited_within(pid: u32, timeout: Duration) -> bool {
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+                return false;
+            };
+            let state = WaitForSingleObject(handle, timeout.as_millis() as u32);
+            let _ = CloseHandle(handle);
+            state == WAIT_OBJECT_0
+        }
     }
 
     pub struct Tray {
