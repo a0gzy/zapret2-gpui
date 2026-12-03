@@ -14,7 +14,17 @@ fn main() {
         println!("cargo:rerun-if-changed=app.rc");
 
         // Compile and embed the UAC manifest requiring Administrator privileges directly into the PE executable
-        embed_resource::compile("app.rc", embed_resource::NONE);
+        // Not for zapret2-gpui: gpui embeds its own manifest, and two
+        // manifests in one executable do not link.
+        embed_resource::compile_for("app.rc", ["zapret2", "zapret2-svc"], embed_resource::NONE);
+    }
+
+    // The gpui window: icon only. gpui embeds its own manifest and loads
+    // icon resource 1 for the window and the taskbar.
+    if target_os == "windows" && std::env::var_os("CARGO_FEATURE_GPUI_UI").is_some() {
+        println!("cargo:rerun-if-changed=gui.rc");
+        println!("cargo:rerun-if-changed=icons/icon.ico");
+        embed_resource::compile_for("gui.rc", ["zapret2-gpui"], embed_resource::NONE);
     }
 
     // Self-extracting native build (scripts/build_dist.ps1): the engine

@@ -1,0 +1,13 @@
+[package]
+name = "fxc-shim"
+version = "0.1.0"
+description = "Stand-in for fxc.exe: compiles HLSL through the system d3dcompiler_47.dll"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fxc"
+path = "src/main.rs"
+
+# Standalone tool: not part of the app workspace.
+[workspace]

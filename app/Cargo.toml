@@ -15,6 +15,17 @@ path = "src/native/main.rs"
 name = "zapret2-svc"
 path = "src/bin/svc.rs"
 
+# New GUI on gpui, built next to the egui one until it reaches parity:
+#   cargo build --features gpui-ui --bin zapret2-gpui
+# Release builds need GPUI_FXC_PATH (see tools/fxc-shim).
+[[bin]]
+name = "zapret2-gpui"
+path = "src/gui/main.rs"
+required-features = ["gpui-ui"]
+
+[features]
+gpui-ui = ["dep:gpui-kit"]
+
 [build-dependencies]
 embed-resource = "2.5"
 
@@ -56,6 +67,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.25"
+# gpui pulls in desktop system libraries, so it stays out of the Linux
+# service build.
+gpui-kit = { version = "0.12", optional = true }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies.windows]

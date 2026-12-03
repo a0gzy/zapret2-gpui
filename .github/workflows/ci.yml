@@ -44,3 +44,21 @@ jobs:
 
       - name: Build zapret2-svc
         run: cargo build --locked --manifest-path app/Cargo.toml --bin zapret2-svc
+
+  windows-gpui:
+    name: Windows gpui window build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          key: gpui
+
+      # The release ships this binary (scripts/build_gpui.ps1). A debug
+      # build is enough to catch compile errors: it needs no shader compiler.
+      - name: Build zapret2-gpui
+        run: cargo build --locked --manifest-path app/Cargo.toml --features gpui-ui --bin zapret2-gpui
