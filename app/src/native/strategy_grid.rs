@@ -406,11 +406,31 @@ pub struct Tried {
     pub ms: Option<u64>,
 }
 
+/// Version of the history file; a file of another version is read as
+/// empty. Raised when earlier results cannot be trusted.
+///
+/// 2: before it the probes reused kept-alive connections, so most chains
+/// were recorded with the result of a connection opened under another
+/// chain (see `DiagnosticsService::probe_client`).
+const HISTORY_VERSION: u32 = 2;
+
 /// Chains already tried on this machine, keyed by [`Candidate::key`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct History {
+    /// Missing in files written before versions existed: read as 0.
+    #[serde(default)]
+    version: u32,
     #[serde(default)]
     pub tried: BTreeMap<String, Tried>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            version: HISTORY_VERSION,
+            tried: BTreeMap::new(),
+        }
+    }
 }
 
 impl History {
@@ -421,8 +441,15 @@ impl History {
     /// A missing or unreadable file is an empty history.
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    /// Unreadable text and files of another version are an empty history.
+    fn parse(text: &str) -> Self {
+        serde_json::from_str::<Self>(text)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .filter(|history| history.version == HISTORY_VERSION)
             .unwrap_or_default()
     }
 
@@ -623,7 +650,19 @@ mod tests {
         history.record_screen("multisplit:pos=2".to_owned(), 42, true);
         history.record_score("multisplit:pos=2", 5);
         let text = serde_json::to_string(&history).unwrap();
-        let back: History = serde_json::from_str(&text).unwrap();
+        let back = History::parse(&text);
         assert_eq!(back.tried, history.tried);
+    }
+
+    #[test]
+    fn history_of_another_version_is_dropped() {
+        // Written before versions existed: results of reused connections.
+        let old = r#"{"tried":{"y:multisplit:pos=2":{"at":1,"passed":true,"ms":31}}}"#;
+        assert!(History::parse(old).tried.is_empty());
+        let current = format!(
+            r#"{{"version":{HISTORY_VERSION},"tried":{{"y:multisplit:pos=2":{{"at":1,"passed":true,"ms":310}}}}}}"#
+        );
+        assert_eq!(History::parse(&current).tried.len(), 1);
+        assert!(History::parse("not json").tried.is_empty());
     }
 }

@@ -23,7 +23,7 @@ use crate::engine::probes::{
     DiagnosticsReport, DiagnosticsService, ProbeStatus, StrategyProbeResult,
     StrategyScreenResult,
 };
-use crate::engine::{LogEntry, SupervisorState, SupervisorStatus, TgProxyStatus};
+use crate::engine::{LogEntry, RecorderStatus, SupervisorState, SupervisorStatus, TgProxyStatus};
 use crate::platform::process::discover_strategies;
 use crate::platform::settings;
 use crate::svc_client::{ensure_svc_attached, SvcClient};
@@ -111,6 +111,9 @@ pub struct Core {
     pub(super) tune: Mutex<TuneState>,
     pub(super) tune_cancel: AtomicBool,
     pub tune_fast: AtomicBool,
+    /// Auto-tune and generator: no quick screen, every variant gets the
+    /// precise check.
+    pub tune_deep: AtomicBool,
     /// Config generator: how many chains one run tries.
     pub gen_limit: std::sync::atomic::AtomicUsize,
     /// Config generator: leave out chains already tried on this machine.
@@ -145,6 +148,7 @@ impl Core {
             tune: Mutex::new(TuneState::default()),
             tune_cancel: AtomicBool::new(false),
             tune_fast: AtomicBool::new(true),
+            tune_deep: AtomicBool::new(false),
             gen_limit: std::sync::atomic::AtomicUsize::new(100),
             gen_skip_tried: AtomicBool::new(true),
             classifier_lock: tokio::sync::Mutex::new(()),
@@ -388,6 +392,34 @@ impl Core {
             .tgproxy_test_connection()
             .await
             .map(|rtt| rtt.as_millis() as u64)
+    }
+
+    // ------------------------------------------------------------------
+    // Address recorder (lives in the service; used by the gpui window)
+    // ------------------------------------------------------------------
+
+    /// State of the recording. A service that is not running has none:
+    /// asking must not start it.
+    #[allow(dead_code)]
+    pub async fn recorder_status(&self) -> Result<RecorderStatus, String> {
+        match self.connected().await {
+            Some(client) => client.recorder_status().await.map_err(recorder_error),
+            None => Ok(RecorderStatus::default()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn recorder_start(&self, paths: Vec<String>) -> Result<RecorderStatus, String> {
+        let client = self.attached().await?;
+        client.recorder_start(paths).await.map_err(recorder_error)
+    }
+
+    #[allow(dead_code)]
+    pub async fn recorder_stop(&self) -> Result<RecorderStatus, String> {
+        match self.connected().await {
+            Some(client) => client.recorder_stop().await.map_err(recorder_error),
+            None => Ok(RecorderStatus::default()),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -915,6 +947,23 @@ pub fn humanize_error(error: String) -> String {
         "Не найден zapret2-svc.exe рядом с приложением. Переустановите программу.".to_owned()
     } else {
         error
+    }
+}
+
+/// The address recorder answers in the service's own words; the common
+/// cases are explained, the rest is shown as it is.
+#[allow(dead_code)]
+fn recorder_error(error: String) -> String {
+    if error.contains("bad command") {
+        "Запущенная служба старой версии и не умеет записывать соединения. Закройте программу через «Выход» и запустите снова.".to_owned()
+    } else if error.contains("already running") {
+        "Запись уже идёт.".to_owned()
+    } else if error.contains("administrator rights") {
+        "Для записи соединений служба должна работать с правами администратора.".to_owned()
+    } else if error.contains("Windows only") {
+        "Запись соединений работает только в Windows.".to_owned()
+    } else {
+        format!("Запись соединений: {error}")
     }
 }
 

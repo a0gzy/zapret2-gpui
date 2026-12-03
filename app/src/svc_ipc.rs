@@ -14,7 +14,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{DiagnosticsReport, LogEntry, SupervisorState, SupervisorStatus, TgProxyStatus};
+use crate::engine::{
+    DiagnosticsReport, LogEntry, RecorderStatus, SupervisorState, SupervisorStatus, TgProxyStatus,
+};
 
 /// Well-known pipe name for the supervisor service.
 pub const SVC_PIPE_NAME: &str = r"\\.\pipe\zapret2-svc";
@@ -106,6 +108,14 @@ pub enum ClientMessage {
     TgproxyTestConnection,
     /// Toggle LAN access (bind 0.0.0.0 for phones). Refused while running.
     TgproxySetLan { enabled: bool },
+    /// Start recording the addresses the given programs (full paths of
+    /// their executables) connect to. The recording runs in the svc, so
+    /// it goes on while the window is closed. Replies with the status.
+    RecorderStart { paths: Vec<String> },
+    /// Stop the recording; its result stays available.
+    RecorderStop,
+    /// State of the recording and the addresses found so far.
+    RecorderGetStatus,
 }
 
 /// A reply or pushed event from the service.
@@ -142,6 +152,9 @@ pub enum ServerMessage {
         secret: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rtt_ms: Option<u64>,
+        /// Answer to the `recorder-*` commands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recorder_status: Option<RecorderStatus>,
     },
     /// Pushed to subscribed connections; mirrors `EventSink`.
     Event(SvcEvent),
@@ -168,6 +181,7 @@ impl ServerMessage {
             tgproxy_status: None,
             secret: None,
             rtt_ms: None,
+            recorder_status: None,
         }
     }
 
@@ -180,6 +194,7 @@ impl ServerMessage {
             tgproxy_status: None,
             secret: None,
             rtt_ms: None,
+            recorder_status: None,
         }
     }
 }
@@ -215,6 +230,41 @@ mod tests {
                 assert_eq!(status.state, SupervisorState::Stopped);
             }
             _ => panic!("expected Welcome"),
+        }
+    }
+
+    #[test]
+    fn recorder_commands_and_replies_round_trip() {
+        let start = ClientMessage::RecorderStart {
+            paths: vec![r"c:\games\game.exe".to_string()],
+        };
+        let line = serde_json::to_string(&start).unwrap();
+        assert_eq!(line, r#"{"cmd":"recorder-start","paths":["c:\\games\\game.exe"]}"#);
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"cmd":"recorder-get-status"}"#),
+            Ok(ClientMessage::RecorderGetStatus)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"cmd":"recorder-stop"}"#),
+            Ok(ClientMessage::RecorderStop)
+        ));
+
+        // A reply without the field (an older svc, or any other command)
+        // still parses; a reply with it carries the entries.
+        let plain: ServerMessage = serde_json::from_str(r#"{"type":"response","ok":true}"#).unwrap();
+        assert!(matches!(plain, ServerMessage::Response { recorder_status: None, .. }));
+        let reply = r#"{"type":"response","ok":true,"recorder_status":{"recording":true,"apps":["c:\\g.exe"],"entries":[{"ip":"1.2.3.4","port":443,"proto":"tcp","count":2,"domain":"example.com"}]}}"#;
+        match serde_json::from_str::<ServerMessage>(reply).unwrap() {
+            ServerMessage::Response {
+                recorder_status: Some(status),
+                ..
+            } => {
+                assert!(status.recording);
+                assert_eq!(status.entries.len(), 1);
+                assert_eq!(status.entries[0].domain.as_deref(), Some("example.com"));
+                assert!(status.entries[0].cdn.is_none() && status.entries[0].apps.is_empty());
+            }
+            _ => panic!("expected a recorder status"),
         }
     }
 

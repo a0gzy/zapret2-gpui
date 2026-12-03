@@ -406,6 +406,9 @@ fn probe_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .timeout(PER_HOST_TIMEOUT)
             .connect_timeout(Duration::from_secs(6))
+            // No kept-alive connections: a measurement after a strategy
+            // switch must not ride the connection opened before it.
+            .pool_max_idle_per_host(0)
             .user_agent(BROWSER_UA)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())

@@ -35,7 +35,7 @@ use windows::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
-use crate::engine::{EventSink, LogEntry, Supervisor, SupervisorState, TgProxyManager};
+use crate::engine::{EventSink, FlowRecorder, LogEntry, Supervisor, SupervisorState, TgProxyManager};
 use crate::svc_ipc::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 #[cfg(windows)]
 use crate::svc_ipc::SVC_PIPE_NAME;
@@ -85,6 +85,7 @@ async fn handle_client<S>(
     stream: S,
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
+    recorder: FlowRecorder,
     event_tx: broadcast::Sender<SvcEvent>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -142,6 +143,7 @@ async fn handle_client<S>(
                             tgproxy_status: None,
                             secret: None,
                             rtt_ms: None,
+                            recorder_status: None,
                         }).await;
                     }
                     ClientMessage::Start { strategy_id, custom_args } => {
@@ -173,6 +175,7 @@ async fn handle_client<S>(
                             tgproxy_status: None,
                             secret: None,
                             rtt_ms: None,
+                            recorder_status: None,
                         }).await;
                     }
                     ClientMessage::ClearLogs => {
@@ -191,6 +194,7 @@ async fn handle_client<S>(
                         // kills winws2), then terminate. The updater waits for
                         // the pipe to vanish before replacing files.
                         let _ = tgproxy.stop().await;
+                        stop_recorder(&recorder).await;
                         let _ = supervisor.stop().await;
                         std::process::exit(0);
                     }
@@ -219,6 +223,7 @@ async fn handle_client<S>(
                             tgproxy_status: Some(tgproxy.get_status()),
                             secret: None,
                             rtt_ms: None,
+                            recorder_status: None,
                         }).await;
                     }
                     ClientMessage::TgproxySetConfig { port, secret } => {
@@ -238,6 +243,7 @@ async fn handle_client<S>(
                                 tgproxy_status: None,
                                 secret: Some(secret),
                                 rtt_ms: None,
+                                recorder_status: None,
                             },
                             Err(e) => ServerMessage::err(e.to_string()),
                         };
@@ -260,6 +266,7 @@ async fn handle_client<S>(
                                 tgproxy_status: None,
                                 secret: None,
                                 rtt_ms: Some(rtt.as_millis() as u64),
+                                recorder_status: None,
                             },
                             Err(e) => ServerMessage::err(e.to_string()),
                         };
@@ -271,6 +278,26 @@ async fn handle_client<S>(
                             Err(e) => ServerMessage::err(e.to_string()),
                         };
                         let _ = write_msg(&writer, &reply).await;
+                    }
+                    ClientMessage::RecorderStart { paths } => {
+                        // Opening the driver blocks: keep it off the
+                        // async workers.
+                        let rec = recorder.clone();
+                        let started = tokio::task::spawn_blocking(move || rec.start(paths))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        let reply = match started {
+                            Ok(()) => recorder_reply(&recorder),
+                            Err(e) => ServerMessage::err(e),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
+                    }
+                    ClientMessage::RecorderStop => {
+                        stop_recorder(&recorder).await;
+                        let _ = write_msg(&writer, &recorder_reply(&recorder)).await;
+                    }
+                    ClientMessage::RecorderGetStatus => {
+                        let _ = write_msg(&writer, &recorder_reply(&recorder)).await;
                     }
                 }
             }
@@ -295,6 +322,27 @@ async fn handle_client<S>(
             }
         }
     }
+}
+
+/// Reply to the `recorder-*` commands: the current recording state.
+fn recorder_reply(recorder: &FlowRecorder) -> ServerMessage {
+    ServerMessage::Response {
+        ok: true,
+        error: None,
+        status: None,
+        logs: None,
+        tgproxy_status: None,
+        secret: None,
+        rtt_ms: None,
+        recorder_status: Some(recorder.status()),
+    }
+}
+
+/// Stops the recording. Waiting for the observer threads blocks, so it
+/// runs off the async workers.
+pub async fn stop_recorder(recorder: &FlowRecorder) {
+    let rec = recorder.clone();
+    let _ = tokio::task::spawn_blocking(move || rec.stop()).await;
 }
 
 async fn write_msg<W>(
@@ -379,6 +427,7 @@ fn create_secure_pipe() -> std::io::Result<NamedPipeServer> {
 pub async fn run_pipe_server(
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
+    recorder: FlowRecorder,
     event_tx: broadcast::Sender<SvcEvent>,
 ) {
     use std::time::Duration;
@@ -396,9 +445,10 @@ pub async fn run_pipe_server(
             Ok(()) => {
                 let sup = supervisor.clone();
                 let tgp = tgproxy.clone();
+                let rec = recorder.clone();
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
-                    handle_client(server, sup, tgp, tx).await;
+                    handle_client(server, sup, tgp, rec, tx).await;
                 });
             }
             Err(e) => {
@@ -430,6 +480,7 @@ pub async fn run_pipe_server(
 pub async fn run_pipe_server(
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
+    recorder: FlowRecorder,
     event_tx: broadcast::Sender<SvcEvent>,
 ) {
     use std::os::unix::fs::PermissionsExt;
@@ -501,9 +552,10 @@ pub async fn run_pipe_server(
                 }
                 let sup = supervisor.clone();
                 let tgp = tgproxy.clone();
+                let rec = recorder.clone();
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
-                    handle_client(stream, sup, tgp, tx).await;
+                    handle_client(stream, sup, tgp, rec, tx).await;
                 });
             }
             Err(e) => {

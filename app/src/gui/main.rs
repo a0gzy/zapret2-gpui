@@ -34,6 +34,9 @@ mod backend;
 mod icons;
 #[path = "../native/repaint.rs"]
 mod repaint;
+#[path = "../native/site_groups.rs"]
+#[allow(dead_code)]
+mod site_groups;
 #[path = "../native/strategy_grid.rs"]
 #[allow(dead_code)]
 mod strategy_grid;

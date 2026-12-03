@@ -9,6 +9,10 @@
 //! services through it, so connections drop while they run; the state
 //! the cycle found is restored at the end, also on cancel.
 //!
+//! Every measurement opens its own connections (see
+//! `DiagnosticsService::probe_client`): a reused one would report the
+//! candidate it was opened under, not the one being measured.
+//!
 //! Stability rules (results used to differ from run to run):
 //! - candidates are ranked by a fixed priority (zapret2 first, zapret1
 //!   only when enabled), never by a single noisy latency sample;
@@ -31,6 +35,7 @@ use super::backend::{
     strategy_name, Core, NoticeKind, BUSY_TEXT,
 };
 use super::strategy_grid::History;
+use super::site_groups::SiteGroups;
 use super::strategy_mix::{self, Recipe, Slot};
 
 /// zapret2 (winws2) candidates in priority order: proven presets first,
@@ -173,6 +178,9 @@ pub struct TuneState {
     pub custom_target: Option<String>,
     pub generated: Vec<GeneratedConfig>,
     pub cancelled: bool,
+    /// The run skips the quick screen: every variant gets the precise
+    /// check straight away.
+    pub deep: bool,
     priority: HashMap<String, usize>,
     started: Option<Instant>,
 }
@@ -598,6 +606,7 @@ impl Core {
             running: true,
             kind,
             custom_target: custom_target(),
+            deep: self.tune_deep.load(Ordering::SeqCst),
             started: Some(Instant::now()),
             ..TuneState::default()
         };
@@ -671,10 +680,20 @@ impl Core {
         let name_of = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
         let mut last_started = None;
         let mut aborted = false;
+        // With the precise check for everyone there is no screen: every
+        // strategy is a finalist.
+        let deep = self.tune.lock().deep;
 
-        self.tune_log(LogLevel::Info, "Шаг 1: быстрая проверка YouTube на каждой стратегии");
+        if deep {
+            self.tune_log(
+                LogLevel::Info,
+                format!("Точная проверка каждой стратегии, по {FINAL_ROUNDS} замера, без быстрого отсева"),
+            );
+        } else {
+            self.tune_log(LogLevel::Info, "Шаг 1: быстрая проверка YouTube на каждой стратегии");
+        }
         for (i, id) in list.iter().enumerate() {
-            if self.tune_cancelled() {
+            if deep || self.tune_cancelled() {
                 break;
             }
             let name = name_of(id);
@@ -709,6 +728,8 @@ impl Core {
         // not reshuffle who gets the precise check.
         let finalists: Vec<String> = if aborted || self.tune_cancelled() {
             Vec::new()
+        } else if deep {
+            list.clone()
         } else {
             let screened = self.tune.lock().screened.clone();
             list.iter()
@@ -717,7 +738,7 @@ impl Core {
                 .cloned()
                 .collect()
         };
-        if !aborted && !self.tune_cancelled() {
+        if !deep && !aborted && !self.tune_cancelled() {
             if finalists.is_empty() {
                 self.tune_log(LogLevel::Bad, "Ни одна стратегия не прошла быструю проверку");
             } else {
@@ -795,9 +816,9 @@ impl Core {
 
     /// Builds a config group by group.
     ///
-    /// A working config is a mix: YouTube, the other blocked sites,
-    /// Discord and Discord voice each get their own chain (see
-    /// [`strategy_mix`]). The run starts from the flagship's chains, or
+    /// A working config is a mix: YouTube, the other blocked sites and
+    /// Discord each get their own chain (see [`strategy_mix`]; the voice
+    /// section is not searched). The run starts from the flagship's chains, or
     /// from the best chain each group has in the history, then goes
     /// through the groups one at a time: every candidate of a group is
     /// put into the config while the other groups keep their current
@@ -831,7 +852,9 @@ impl Core {
         let max = if custom.is_some() { 8 } else { 6 };
         let limit = self.gen_limit.load(Ordering::SeqCst).clamp(10, 500);
         let skip_tried = self.gen_skip_tried.load(Ordering::SeqCst);
+        let deep = self.tune.lock().deep;
         let mut history = History::load();
+        let mut groups = SiteGroups::load();
 
         // With no connection at all every chain would fail and be
         // remembered as tried, so such a run leaves the history alone.
@@ -846,7 +869,7 @@ impl Core {
         // Starting point.
         let mut recipe = Recipe::baseline();
         let mut resumed = Vec::new();
-        for slot in Slot::ALL {
+        for slot in Slot::SEARCHED {
             let best = history
                 .best(&strategy_mix::key(slot, &Vec::new()))
                 .map(|text| text.split(' ').map(str::to_owned).collect::<Vec<_>>())
@@ -861,7 +884,7 @@ impl Core {
 
         // What each group tries in this run.
         let mut plans: Vec<(Slot, Vec<strategy_mix::Chain>, usize)> = Vec::new();
-        for slot in Slot::ALL {
+        for slot in Slot::SEARCHED {
             let all: Vec<strategy_mix::Chain> = strategy_mix::candidates(slot)
                 .into_iter()
                 .filter(|chain| strategy_mix::available(chain, &bin_dir))
@@ -878,11 +901,33 @@ impl Core {
             let skipped = all.len().saturating_sub(fresh.len());
             plans.push((slot, fresh, skipped));
         }
-        let total: usize = plans.iter().map(|(_, list, _)| list.len() + 1).sum();
+        // The user's groups that asked for a search of their own: each is
+        // measured on its first domain, with the chains of the general
+        // profile as candidates. The history key is the measured domain.
+        let group_budget = (limit / 5).clamp(4, 40);
+        let mut group_plans: Vec<(String, String, String, Vec<strategy_mix::Chain>)> = Vec::new();
+        for group in groups.groups.iter().filter(|g| g.tune && g.active()) {
+            let Some(domain) = group.check_domain() else { continue };
+            let current = group.chain.clone().unwrap_or_else(|| recipe.general.clone());
+            let list: Vec<strategy_mix::Chain> = strategy_mix::candidates(Slot::General)
+                .into_iter()
+                .filter(|chain| strategy_mix::available(chain, &bin_dir) && *chain != current)
+                .filter(|chain| !skip_tried || !history.tried.contains_key(&group_key(domain, chain)))
+                .take(group_budget)
+                .collect();
+            group_plans.push((group.id.clone(), group.name.clone(), domain.to_owned(), list));
+        }
+        let total: usize = plans.iter().map(|(_, list, _)| list.len() + 1).sum::<usize>()
+            + group_plans.iter().map(|(_, _, _, list)| list.len() + 1).sum::<usize>();
         self.tune_log(
             LogLevel::Info,
             format!(
-                "Конфиг собирается по группам: YouTube, сайты, Discord, голос. Вариантов в этом прогоне: {total}{}{}",
+                "Конфиг собирается по группам: YouTube, сайты, Discord. Вариантов в этом прогоне: {total}{}{}{}",
+                if deep {
+                    ". Каждый вариант проверяется точно, в два замера"
+                } else {
+                    ""
+                },
                 if resumed.is_empty() {
                     String::new()
                 } else {
@@ -892,6 +937,11 @@ impl Core {
                     .as_deref()
                     .map_or_else(String::new, |c| format!(". Свой сайт: {c}"))
             ),
+        );
+
+        self.tune_log(
+            LogLevel::Info,
+            "Голос Discord не подбирается: проверить голосовой UDP программе нечем, в конфиге остаётся секция флагмана.",
         );
 
         let mut tops: HashMap<Slot, Vec<strategy_mix::Chain>> = HashMap::new();
@@ -931,8 +981,8 @@ impl Core {
                 done += 1;
                 self.tune_progress(TunePhase::Screen, done, total.max(done), &label);
                 started_any = true;
-                let args = trial.build(&bin_dir, &lists_dir, &extra);
-                let measure = self.measure_slot(slot, args, custom.as_deref()).await;
+                let args = trial.build(&bin_dir, &lists_dir, &extra, &groups);
+                let measure = self.measure_slot(Target::Slot(slot), args, custom.as_deref(), deep).await;
                 let fatal = fatal_probe_error(measure.error.as_deref());
                 let good = measure.engine_running && measure.error.is_none() && ok(measure.status);
                 let line = match &measure.error {
@@ -997,6 +1047,93 @@ impl Core {
             }
             tops.insert(slot, passed.into_iter().take(2).map(|(chain, _, _)| chain).collect());
         }
+        // The user's groups, with the built-in profiles already settled.
+        'user: for (id, name, domain, list) in group_plans {
+            if aborted || self.tune_cancelled() {
+                break;
+            }
+            self.tune_log(
+                LogLevel::Info,
+                format!("Группа «{name}»: вариантов {}, проверка по {domain}", list.len()),
+            );
+            let current = groups
+                .groups
+                .iter()
+                .find(|g| g.id == id)
+                .and_then(|g| g.chain.clone())
+                .unwrap_or_else(|| recipe.general.clone());
+            let mut passed: Vec<(strategy_mix::Chain, u64, usize)> = Vec::new();
+            for (order, chain) in std::iter::once(current).chain(list).enumerate() {
+                if self.tune_cancelled() {
+                    break 'user;
+                }
+                let mut trial_groups = groups.clone();
+                if let Some(group) = trial_groups.get_mut(&id) {
+                    group.chain = Some(chain.clone());
+                }
+                let label = format!("{name}: {}", strategy_mix::label(&chain));
+                done += 1;
+                self.tune_progress(TunePhase::Screen, done, total.max(done), &label);
+                started_any = true;
+                let args = recipe.build(&bin_dir, &lists_dir, &extra, &trial_groups);
+                let measure = self.measure_slot(Target::Site(&domain), args, None, deep).await;
+                let fatal = fatal_probe_error(measure.error.as_deref());
+                let good = measure.engine_running && measure.error.is_none() && ok(measure.status);
+                let line = match &measure.error {
+                    Some(error) => format!("{label}: {error}"),
+                    None => format!(
+                        "{label}: {}{}",
+                        status_word(measure.status),
+                        measure.ms.map_or_else(String::new, |ms| format!(" {ms} мс"))
+                    ),
+                };
+                self.tune_log(if good { LogLevel::Good } else { LogLevel::Bad }, line);
+                self.tune.lock().screened.push(StrategyScreenResult {
+                    strategy_id: format!("{}-{id}-{order}", recipe.id()),
+                    strategy_name: label,
+                    youtube_status: measure.status,
+                    youtube_ms: measure.ms,
+                    engine_running: measure.engine_running,
+                    error: measure.error.clone(),
+                    custom_status: None,
+                });
+                if let Some(message) = fatal {
+                    self.tune.lock().error = Some(message);
+                    aborted = true;
+                    break 'user;
+                }
+                if measure.engine_running && measure.error.is_none() {
+                    engine_worked = true;
+                    if record {
+                        history.record(group_key(&domain, &chain), now_epoch(), good, measure.ms.filter(|_| good));
+                        let _ = history.save();
+                    }
+                }
+                if good {
+                    passed.push((chain, measure.ms.unwrap_or(u64::MAX), order));
+                }
+            }
+            passed.sort_by_key(|(_, ms, order)| (ms / LATENCY_BUCKET_MS, *order));
+            match passed.into_iter().next() {
+                Some((best, ms, _)) => {
+                    self.tune_log(
+                        LogLevel::Good,
+                        format!("Лучшее для группы «{name}»: {} ({ms} мс)", strategy_mix::label(&best)),
+                    );
+                    if let Some(group) = groups.get_mut(&id) {
+                        group.chain = Some(best);
+                        group.last_ms = Some(ms);
+                    }
+                    if let Err(error) = groups.save() {
+                        self.tune_log(LogLevel::Bad, format!("Не удалось сохранить группу «{name}»: {error}"));
+                    }
+                }
+                None => self.tune_log(
+                    LogLevel::Bad,
+                    format!("Для группы «{name}» ни один вариант не прошёл, цепочка не изменена"),
+                ),
+            }
+        }
         // A chain the engine refuses to start with is tried as well, but
         // only when the engine did start with other chains: otherwise the
         // fault is not in the chains.
@@ -1041,7 +1178,7 @@ impl Core {
             }
             let id = combo.id();
             let label = combo.label();
-            let args = combo.build(&bin_dir, &lists_dir, &extra);
+            let args = combo.build(&bin_dir, &lists_dir, &extra, &groups);
             {
                 let mut tune = self.tune.lock();
                 let order = tune.priority.len();
@@ -1103,8 +1240,16 @@ impl Core {
     }
 
     /// Starts the engine with a trial config and measures the service of
-    /// one group through it.
-    async fn measure_slot(&self, slot: Slot, args: Vec<String>, custom: Option<&str>) -> SlotMeasure {
+    /// one group through it. `deep` is the precise check: YouTube with
+    /// the body download, and a second measurement through the same
+    /// engine; the worse status of the two stays.
+    async fn measure_slot(
+        &self,
+        target: Target<'_>,
+        args: Vec<String>,
+        custom: Option<&str>,
+        deep: bool,
+    ) -> SlotMeasure {
         let running = match self.launch_for_probe(&Launch::Args(args)).await {
             Ok(running) => running,
             Err(error) => {
@@ -1116,34 +1261,54 @@ impl Core {
                 }
             }
         };
-        let (status, ms) = match slot {
-            Slot::Youtube => {
-                let m = self.diag.probe_youtube().await;
-                (m.status, m.latency_ms)
-            }
-            Slot::Discord => {
-                let m = self.diag.probe_discord().await;
-                (m.status, m.latency_ms)
-            }
-            Slot::Voice => {
-                let m = self.diag.probe_discord_voice().await;
-                (m.status, m.latency_ms)
-            }
-            // A site from the general profile, and the user's own one.
-            Slot::General => {
-                let (site, own) = tokio::join!(self.diag.probe_twitter(), self.probe_custom(custom));
-                match own {
-                    Some(own) => (worse(site.status, own.status), avg(site.latency_ms, own.latency_ms)),
-                    None => (site.status, site.latency_ms),
-                }
-            }
-        };
+        let (mut status, mut ms) = self.check_target(target, custom, deep).await;
+        if deep && ok(status) && !self.tune_cancelled() {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let (again, again_ms) = self.check_target(target, custom, deep).await;
+            status = worse(status, again);
+            ms = avg(ms, again_ms);
+        }
         let (engine_running, error) = self.engine_held(running).await;
         SlotMeasure {
             status,
             ms,
             engine_running,
             error,
+        }
+    }
+
+    /// One measurement of a group's service through the running engine.
+    async fn check_target(&self, target: Target<'_>, custom: Option<&str>, deep: bool) -> (ProbeStatus, Option<u64>) {
+        match target {
+            // A user's group: its own domain.
+            Target::Site(domain) => {
+                let m = self.diag.probe_custom(domain).await;
+                (m.status, m.latency_ms)
+            }
+            Target::Slot(Slot::Youtube) => {
+                let m = if deep {
+                    self.diag.probe_youtube_deep().await
+                } else {
+                    self.diag.probe_youtube().await
+                };
+                (m.status, m.latency_ms)
+            }
+            Target::Slot(Slot::Discord) => {
+                let m = self.diag.probe_discord().await;
+                (m.status, m.latency_ms)
+            }
+            Target::Slot(Slot::Voice) => {
+                let m = self.diag.probe_discord_voice().await;
+                (m.status, m.latency_ms)
+            }
+            // A site from the general profile, and the user's own one.
+            Target::Slot(Slot::General) => {
+                let (site, own) = tokio::join!(self.diag.probe_twitter(), self.probe_custom(custom));
+                match own {
+                    Some(own) => (worse(site.status, own.status), avg(site.latency_ms, own.latency_ms)),
+                    None => (site.status, site.latency_ms),
+                }
+            }
         }
     }
 }
@@ -1193,6 +1358,35 @@ fn merge(a: StrategyProbeResult, b: StrategyProbeResult) -> StrategyProbeResult 
 // ----------------------------------------------------------------------
 // Generated configs
 // ----------------------------------------------------------------------
+
+/// What a quick check measures: a built-in group or a user's domain.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Slot(Slot),
+    Site(&'a str),
+}
+
+/// History key of a chain tried for a user's group, by the domain it
+/// was measured on.
+fn group_key(domain: &str, chain: &strategy_mix::Chain) -> String {
+    format!("u:{domain}:{}", chain.join(" "))
+}
+
+/// Builds the config to run right now, without a search: the best chains
+/// the history knows (the flagship's where it knows none) plus the user's
+/// site groups. Returns the engine arguments and a short description.
+#[allow(dead_code)] // gpui window only
+pub fn compose_config(groups: &SiteGroups) -> Result<(Vec<String>, String), String> {
+    let binaries = crate::platform::process::resolve_binaries().map_err(|e| e.to_string())?;
+    let bin_dir = binaries.bin_dir.clone();
+    let lists_dir = binaries
+        .lists_dir
+        .clone()
+        .unwrap_or_else(|| bin_dir.join("../lists"));
+    let recipe = Recipe::from_history(&History::load(), &bin_dir);
+    let extra: Vec<String> = custom_target().as_deref().and_then(domain_of).into_iter().collect();
+    Ok((recipe.build(&bin_dir, &lists_dir, &extra, groups), recipe.label()))
+}
 
 /// Result of the quick check of one group.
 struct SlotMeasure {

@@ -21,8 +21,8 @@ use crate::theme::{self, color};
 const SHOWN: usize = 200;
 
 pub struct State {
-    running: Vec<AppInfo>,
-    load: Slot<Vec<AppInfo>>,
+    pub(super) running: Vec<AppInfo>,
+    pub(super) load: Slot<Vec<AppInfo>>,
     /// Unsaved choice; None = same as the settings.
     draft: Option<(AppSplitMode, BTreeSet<String>)>,
     show_system: bool,
@@ -112,6 +112,34 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement {
+    let (mode, apps) = current(shell);
+    refresh(shell, &apps);
+
+    let mut page = div().flex().flex_col().gap_4();
+    if shell.apps.draft.is_some() {
+        page = page.child(unsaved_bar(cx));
+    }
+    page.child(mode_card(shell, mode, cx)).child(
+        div()
+            .flex()
+            .items_start()
+            .gap_4()
+            .child(chosen_card(shell, mode, &apps, cx))
+            .child(running_card(
+                shell,
+                &apps,
+                "app-running",
+                "Внутри одного браузера разделить вкладки нельзя: это один exe. Лаунчеры и их помощники — отдельные exe, отмечать нужно каждый.",
+                cx,
+                toggle_app,
+            )),
+    )
+}
+
+/// Takes the finished background reads (the running programs, icons) and
+/// asks for the icons of the running programs and of `chosen`. The
+/// address recorder screen shares the list and the icons.
+pub(super) fn refresh(shell: &mut Shell, chosen: &BTreeSet<String>) {
     if let Some(list) = shell.apps.load.take() {
         shell.apps.running = list;
     }
@@ -121,8 +149,7 @@ pub fn render(
             shell.apps.icons.insert(path, image);
         }
     }
-    let (mode, apps) = current(shell);
-    let wanted: Vec<String> = apps
+    let wanted: Vec<String> = chosen
         .iter()
         .cloned()
         .chain(
@@ -135,19 +162,15 @@ pub fn render(
         .collect();
     let bg = shell.bg.clone();
     shell.apps.request_icons(&bg, wanted.into_iter());
+}
 
-    let mut page = div().flex().flex_col().gap_4();
-    if shell.apps.draft.is_some() {
-        page = page.child(unsaved_bar(cx));
-    }
-    page.child(mode_card(shell, mode, cx)).child(
-        div()
-            .flex()
-            .items_start()
-            .gap_4()
-            .child(chosen_card(shell, mode, &apps, cx))
-            .child(running_card(shell, &apps, cx)),
-    )
+/// Moves a program between the chosen and the running column.
+fn toggle_app(shell: &mut Shell, path: String) {
+    edit(shell, |_, apps| {
+        if !apps.remove(&path) {
+            apps.insert(path);
+        }
+    });
 }
 
 fn unsaved_bar(cx: &mut Context<Shell>) -> impl IntoElement {
@@ -231,14 +254,16 @@ fn mode_card(shell: &Shell, mode: AppSplitMode, cx: &mut Context<Shell>) -> impl
         })
 }
 
-/// One program: icon, name, path. A click moves it to the other column.
-fn app_row(
+/// One program: icon, name, path. A click hands its path to `on_click`
+/// (the screen moves it to the other column).
+pub(super) fn program_row(
     shell: &Shell,
     id: (&'static str, usize),
     name: String,
     path: String,
     chosen: bool,
     cx: &mut Context<Shell>,
+    on_click: impl Fn(&mut Shell, String) + 'static,
 ) -> impl IntoElement {
     let toggled = path.clone();
     let icon = match shell.apps.icons.get(&path).cloned().flatten() {
@@ -261,12 +286,7 @@ fn app_row(
         .cursor_pointer()
         .hover(|s| s.bg(color(theme::RAISED)))
         .on_click(cx.listener(move |shell, _, _, cx| {
-            let path = toggled.clone();
-            edit(shell, |_, apps| {
-                if !apps.remove(&path) {
-                    apps.insert(path);
-                }
-            });
+            on_click(shell, toggled.clone());
             cx.notify();
         }))
         .child(icon)
@@ -300,7 +320,7 @@ fn app_row(
         )
 }
 
-fn name_of(path: &str) -> String {
+pub(super) fn name_of(path: &str) -> String {
     path.rsplit('\\').next().unwrap_or(path).to_owned()
 }
 
@@ -336,13 +356,14 @@ fn chosen_card(
         card = card.child(theme::muted("Пока пусто. Нажмите на программу справа, чтобы добавить её сюда."));
     }
     for (index, path) in apps.iter().enumerate() {
-        card = card.child(app_row(
+        card = card.child(program_row(
             shell,
             ("app-chosen", index),
             name_of(path),
             path.clone(),
             true,
             cx,
+            toggle_app,
         ));
     }
     card.child(div().h(px(4.0)))
@@ -373,7 +394,16 @@ fn chosen_card(
         )
 }
 
-fn running_card(shell: &Shell, apps: &BTreeSet<String>, cx: &mut Context<Shell>) -> impl IntoElement {
+/// The running programs that are not in `apps`, with the search field.
+/// A click on a row hands its path to `on_click`.
+pub(super) fn running_card(
+    shell: &Shell,
+    apps: &BTreeSet<String>,
+    row_id: &'static str,
+    note: &'static str,
+    cx: &mut Context<Shell>,
+    on_click: fn(&mut Shell, String),
+) -> impl IntoElement {
     let state = &shell.apps;
     let windir = std::env::var("WINDIR")
         .unwrap_or_else(|_| r"C:\Windows".to_owned())
@@ -433,7 +463,7 @@ fn running_card(shell: &Shell, apps: &BTreeSet<String>, cx: &mut Context<Shell>)
         if index >= SHOWN {
             break;
         }
-        card = card.child(app_row(shell, ("app-running", index), app.name.clone(), path, false, cx));
+        card = card.child(program_row(shell, (row_id, index), app.name.clone(), path, false, cx, on_click));
         index += 1;
     }
     if index == 0 && !state.load.busy() {
@@ -443,9 +473,7 @@ fn running_card(shell: &Shell, apps: &BTreeSet<String>, cx: &mut Context<Shell>)
             "Ничего не найдено."
         }));
     }
-    card.child(div().h(px(4.0))).child(theme::faint(
-        "Внутри одного браузера разделить вкладки нельзя: это один exe. Лаунчеры и их помощники — отдельные exe, отмечать нужно каждый.",
-    ))
+    card.child(div().h(px(4.0))).child(theme::faint(note))
 }
 
 /// Encodes RGBA pixels as an uncompressed PNG: enough to hand a small

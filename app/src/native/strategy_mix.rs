@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use super::site_groups::SiteGroups;
 use super::strategy_grid;
 
 /// `--lua-desync` values of one profile, in execution order.
@@ -64,6 +65,13 @@ pub enum Slot {
 impl Slot {
     pub const ALL: [Slot; 4] = [Slot::Youtube, Slot::General, Slot::Discord, Slot::Voice];
 
+    /// Slots the generator searches. Discord voice is not one of them:
+    /// it is UDP, and the program has no check that goes through the
+    /// voice profile (the "voice" probe is an HTTPS request to the
+    /// Discord API), so a search there would pick a section by noise.
+    /// The voice section stays the flagship's.
+    pub const SEARCHED: [Slot; 3] = [Slot::Youtube, Slot::General, Slot::Discord];
+
     /// Prefix of the slot's entries in the history file.
     fn prefix(self) -> &'static str {
         match self {
@@ -86,10 +94,10 @@ impl Slot {
     /// Share of a run's budget this slot gets, in percent.
     pub fn share(self) -> usize {
         match self {
-            Slot::Youtube => 40,
-            Slot::General => 35,
-            Slot::Discord => 18,
-            Slot::Voice => 7,
+            Slot::Youtube => 42,
+            Slot::General => 38,
+            Slot::Discord => 20,
+            Slot::Voice => 0,
         }
     }
 }
@@ -444,6 +452,23 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// The best chain of every slot the history knows, the flagship's
+    /// chain where it knows none: the config to run without a new search.
+    #[allow(dead_code)] // gpui window only
+    pub fn from_history(history: &strategy_grid::History, bin_dir: &Path) -> Self {
+        let mut recipe = Self::baseline();
+        for slot in Slot::SEARCHED {
+            let best = history
+                .best(&key(slot, &Vec::new()))
+                .map(|text| text.split(' ').map(str::to_owned).collect::<Chain>())
+                .filter(|chain| !chain.is_empty() && available(chain, bin_dir));
+            if let Some(chain) = best {
+                recipe.set(slot, chain);
+            }
+        }
+        recipe
+    }
+
     /// The flagship's own chains: where the search starts.
     pub fn baseline() -> Self {
         let first = |slot| candidates(slot).into_iter().next().unwrap_or_default();
@@ -497,8 +522,15 @@ impl Recipe {
     /// chains in the YouTube, Discord, general and voice profiles. The
     /// IP-set fallback uses the general chain, as most presets do.
     /// `extra_domains` are added to the general profile (the user's own
-    /// site from the tuning screen).
-    pub fn build(&self, bin_dir: &Path, lists_dir: &Path, extra_domains: &[String]) -> Vec<String> {
+    /// site from the tuning screen). The user's site groups go in front
+    /// of the built-in TCP profiles: the first matching profile wins.
+    pub fn build(
+        &self,
+        bin_dir: &Path,
+        lists_dir: &Path,
+        extra_domains: &[String],
+        groups: &SiteGroups,
+    ) -> Vec<String> {
         let l = |file: &str| {
             if bin_dir.join("lists").join(file).is_file() {
                 format!("lists/{file}")
@@ -540,6 +572,8 @@ impl Recipe {
             "--filter-udp=19294-19344,50000-65535".into(),
         ]);
         args.extend(self.voice.iter().cloned());
+        // The user's own groups.
+        args.extend(groups.sections(&self.general));
         // Discord over TCP.
         args.extend([
             "--new=discord_media".into(),
@@ -605,7 +639,7 @@ pub fn budget(slot: Slot, limit: usize) -> usize {
 /// Every history key the generator can produce, for the "tried N of M"
 /// counter.
 pub fn all_keys() -> Vec<String> {
-    Slot::ALL
+    Slot::SEARCHED
         .iter()
         .flat_map(|slot| candidates(*slot).into_iter().map(|c| key(*slot, &c)))
         .collect()
@@ -690,7 +724,15 @@ mod tests {
         let mut recipe = Recipe::baseline();
         recipe.youtube = chain(&["multidisorder:pos=2,midsld:ip_id=zero"]);
         recipe.discord = chain(&["fake:blob=tls_google:repeats=6:tcp_ts=-600000"]);
-        let args = recipe.build(Path::new("no-such-dir"), Path::new("lists"), &["rutracker.org".to_owned()]);
+        let mut groups = SiteGroups::default();
+        let game = groups.add("Game").unwrap();
+        groups.add_items(&game, "riotgames.com").unwrap();
+        let args = recipe.build(
+            Path::new("no-such-dir"),
+            Path::new("lists"),
+            &["rutracker.org".to_owned()],
+            &groups,
+        );
         let section = |name: &str| -> Vec<String> {
             let start = args.iter().position(|a| a == &format!("--new={name}")).unwrap();
             args[start + 1..]
@@ -709,15 +751,83 @@ mod tests {
             .iter()
             .any(|a| a == "--hostlist-domains=x.com,twitter.com,twimg.com,t.co,rutracker.org"));
         assert!(section("discord_voice").contains(&"--payload=all".to_owned()));
+        // The group follows the general chain and precedes the built-in
+        // TCP profiles.
+        assert_eq!(desync("group_g1"), desync("general_https"));
+        let at = |name: &str| args.iter().position(|a| a == &format!("--new={name}")).unwrap();
+        assert!(at("group_g1") < at("discord_media") && at("group_g1") < at("general_https"));
         // Different recipes get different ids.
         assert_ne!(recipe.id(), Recipe::baseline().id());
+    }
+
+    /// Manual check against the real engine: every candidate of every
+    /// slot, placed into the config, goes through `winws2 --dry-run`.
+    /// The engine only parses the command line and loads the lists; the
+    /// driver is not opened and no traffic is touched. Not a CI test:
+    /// it needs the engine files in `<repo>/bin`.
+    ///
+    /// `cargo test engine_accepts_every_candidate -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn engine_accepts_every_candidate() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bin_dir = repo.join("bin");
+        let lists_dir = repo.join("lists");
+        let exe = bin_dir.join("winws2-split.exe");
+        assert!(exe.is_file(), "no engine at {}", exe.display());
+        let mut groups = SiteGroups::default();
+        let game = groups.add("Game").unwrap();
+        groups.add_items(&game, "riotgames.com 162.249.72.0/24 2a00:1450::200e").unwrap();
+
+        let mut checked = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for slot in Slot::ALL {
+            for candidate in candidates(slot) {
+                if !available(&candidate, &bin_dir) {
+                    continue;
+                }
+                let mut recipe = Recipe::baseline();
+                recipe.set(slot, candidate.clone());
+                let args = recipe.build(&bin_dir, &lists_dir, &["rutracker.org".to_owned()], &groups);
+                let run = || {
+                    std::process::Command::new(&exe)
+                        .arg("--dry-run")
+                        .args(&args)
+                        .current_dir(&bin_dir)
+                        // The engine asks for elevation in its manifest;
+                        // a dry run does not need it.
+                        .env("__COMPAT_LAYER", "RunAsInvoker")
+                        .output()
+                        .expect("engine did not start")
+                };
+                // Started hundreds of times in a row, the engine now and
+                // then exits at once with no output; a real rejection
+                // repeats.
+                let mut output = run();
+                if !output.status.success() {
+                    output = run();
+                }
+                checked += 1;
+                if !output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                        + &String::from_utf8_lossy(&output.stderr);
+                    let tail: Vec<&str> = text.lines().rev().take(3).collect();
+                    failed.push(format!("{slot:?}: {}\n    {}", candidate.join(" "), tail.join(" | ")));
+                }
+            }
+        }
+        println!("checked {checked} configs, rejected {}", failed.len());
+        assert!(failed.is_empty(), "the engine rejects:\n{}", failed.join("\n"));
     }
 
     #[test]
     fn budget_follows_the_limit() {
         assert!(budget(Slot::Youtube, 100) >= 35);
         assert!(budget(Slot::General, 30) >= 8);
-        assert_eq!(budget(Slot::Voice, 30), 2);
-        assert!(budget(Slot::Voice, 500) <= candidates(Slot::Voice).len());
+        assert!(budget(Slot::Discord, 500) <= candidates(Slot::Discord).len());
+        // The whole budget goes to the slots that are searched.
+        assert_eq!(Slot::SEARCHED.iter().map(|slot| slot.share()).sum::<usize>(), 100);
+        assert!(!Slot::SEARCHED.contains(&Slot::Voice));
     }
 }

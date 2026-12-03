@@ -24,6 +24,9 @@ mod pages;
 mod payload;
 mod repaint;
 mod shot;
+// The editing half is used by the gpui window only.
+#[allow(dead_code)]
+mod site_groups;
 mod strategy_grid;
 mod strategy_mix;
 mod theme;

@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 pub mod events;
+pub mod flow_recorder;
 pub mod imported_strategies;
 pub mod logger;
 pub mod managed;
@@ -16,6 +17,7 @@ pub mod youtube_probe;
 pub mod tgproxy;
 pub mod transport;
 pub use events::{EventSink, NullSink, SinkSlot};
+pub use flow_recorder::{FlowRecorder, RecorderStatus};
 pub use logger::FileLogger;
 pub use managed::ManagedSidecar;
 pub use probes::{DiagnosticsReport, DiagnosticsService, ProbeMetric, ProbeStatus, StrategyProbeResult};

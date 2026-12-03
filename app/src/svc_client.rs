@@ -17,7 +17,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::Mutex;
 
-use crate::engine::{LogEntry, Supervisor, SupervisorStatus, TgProxyManager, TgProxyStatus};
+use crate::engine::{
+    LogEntry, RecorderStatus, Supervisor, SupervisorStatus, TgProxyManager, TgProxyStatus,
+};
 use crate::svc_ipc::{ClientMessage, ServerMessage, APP_VERSION, PROTOCOL_VERSION};
 #[cfg(windows)]
 use crate::svc_ipc::SVC_PIPE_NAME;
@@ -379,6 +381,32 @@ impl SvcClient {
             .await
             .map_err(|e| e.to_string())?;
         Self::into_response(msg).map(|_| ())
+    }
+
+    /// One `recorder-*` exchange: every such command answers with the
+    /// state of the recording.
+    async fn recorder_call(&self, msg: ClientMessage) -> Result<RecorderStatus, String> {
+        let reply = self.roundtrip(&msg).await.map_err(|e| e.to_string())?;
+        match Self::into_response(reply)? {
+            ServerMessage::Response {
+                recorder_status: Some(status),
+                ..
+            } => Ok(status),
+            _ => Err("svc returned no recorder status".to_string()),
+        }
+    }
+
+    /// Starts recording the addresses the given programs connect to.
+    pub async fn recorder_start(&self, paths: Vec<String>) -> Result<RecorderStatus, String> {
+        self.recorder_call(ClientMessage::RecorderStart { paths }).await
+    }
+
+    pub async fn recorder_stop(&self) -> Result<RecorderStatus, String> {
+        self.recorder_call(ClientMessage::RecorderStop).await
+    }
+
+    pub async fn recorder_status(&self) -> Result<RecorderStatus, String> {
+        self.recorder_call(ClientMessage::RecorderGetStatus).await
     }
 
     /// Asks the svc to stop its engine and terminate. Used by the

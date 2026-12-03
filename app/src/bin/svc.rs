@@ -32,8 +32,8 @@ use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 #[cfg(windows)]
 use windows::Win32::System::Threading::CreateMutexW;
 
-use crate::engine::{EventSink, Supervisor, TgProxyManager};
-use crate::svc_server::{run_pipe_server, PipeSink};
+use crate::engine::{EventSink, FlowRecorder, Supervisor, TgProxyManager};
+use crate::svc_server::{run_pipe_server, stop_recorder, PipeSink};
 
 #[derive(Parser, Debug)]
 #[command(name = "zapret2-svc", about = "Headless zapret2 supervisor service")]
@@ -152,6 +152,13 @@ async fn main() {
     let tgproxy = Arc::new(TgProxyManager::new(supervisor.clone()));
     tgproxy.set_event_sink(sink);
 
+    // Records which addresses chosen programs connect to. It lives here
+    // for the same reason: a recording goes on while the window is closed.
+    let recorder = {
+        let log = supervisor.clone();
+        FlowRecorder::new(move |level, message| log.log(level, message))
+    };
+
     // Restore the bridge when it was left enabled (best-effort).
     let tgproxy_auto = tgproxy.clone();
     tokio::spawn(async move {
@@ -179,6 +186,7 @@ async fn main() {
     let server_task = tokio::spawn(run_pipe_server(
         supervisor.clone(),
         tgproxy.clone(),
+        recorder.clone(),
         event_tx,
     ));
 
@@ -186,5 +194,6 @@ async fn main() {
     println!("zapret2-svc shutting down...");
     server_task.abort();
     let _ = tgproxy.stop().await;
+    stop_recorder(&recorder).await;
     let _ = supervisor.stop().await;
 }

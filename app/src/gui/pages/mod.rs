@@ -2,7 +2,9 @@
 //! shell state and the latest backend snapshot.
 
 pub mod apps;
+pub mod collector;
 pub mod diagnostics;
+pub mod groups;
 pub mod home;
 pub mod lists;
 pub mod logs;

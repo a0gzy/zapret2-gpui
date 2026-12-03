@@ -97,4 +97,6 @@ features = [
     "Win32_System_Time",
     # Native UI: app icons for per-app split.
     "Win32_Graphics_Gdi",
+    # Flow recorder: WinDivert.dll is loaded at run time.
+    "Win32_System_LibraryLoader",
 ]

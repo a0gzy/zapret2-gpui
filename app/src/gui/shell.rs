@@ -30,6 +30,8 @@ pub enum Page {
     Strategies,
     Tuning,
     Lists,
+    Groups,
+    Collector,
     Apps,
     Network,
     Telegram,
@@ -45,6 +47,8 @@ impl Page {
             Page::Strategies => "Стратегии",
             Page::Tuning => "Подбор",
             Page::Lists => "Списки доменов",
+            Page::Groups => "Группы сайтов",
+            Page::Collector => "Сбор адресов",
             Page::Apps => "Приложения",
             Page::Network => "DNS и hosts",
             Page::Telegram => "Telegram",
@@ -60,6 +64,8 @@ impl Page {
             Page::Strategies => "Стратегии обхода",
             Page::Tuning => "Подбор стратегии",
             Page::Lists => "Списки доменов",
+            Page::Groups => "Группы сайтов со своей стратегией",
+            Page::Collector => "Сбор адресов программы",
             Page::Apps => "Разделение по приложениям",
             Page::Network => "DNS и hosts",
             Page::Telegram => "Telegram-мост",
@@ -83,6 +89,8 @@ impl Page {
             Page::Strategies => IconName::Shield,
             Page::Tuning => IconName::WandSparkles,
             Page::Lists => IconName::List,
+            Page::Groups => IconName::Shield,
+            Page::Collector => IconName::Radar,
             Page::Apps => IconName::AppWindow,
             Page::Network => IconName::Globe,
             Page::Telegram => IconName::Send,
@@ -98,7 +106,14 @@ const NAVIGATION: [(&str, &[Page]); 4] = [
     ("", &[Page::Home]),
     (
         "ОБХОД",
-        &[Page::Strategies, Page::Tuning, Page::Lists, Page::Apps],
+        &[
+            Page::Strategies,
+            Page::Tuning,
+            Page::Groups,
+            Page::Collector,
+            Page::Lists,
+            Page::Apps,
+        ],
     ),
     ("СЕТЬ", &[Page::Network, Page::Telegram]),
     ("СЕРВИС", &[Page::Diagnostics, Page::Logs, Page::Settings]),
@@ -224,6 +239,8 @@ pub struct Shell {
     pub settings_page: pages::settings::State,
     pub lists: pages::lists::State,
     pub apps: pages::apps::State,
+    pub groups: pages::groups::State,
+    pub collector: pages::collector::State,
     toasts: Vec<Toast>,
     last_second: Instant,
     _tray: Option<tray_icon::TrayIcon>,
@@ -302,6 +319,8 @@ impl Shell {
             settings_page: pages::settings::State::default(),
             lists: pages::lists::State::new(window, cx),
             apps: pages::apps::State::new(window, cx),
+            groups: pages::groups::State::new(window, cx),
+            collector: pages::collector::State::new(window, cx),
             settings,
             tabs: std::iter::once((page, tab)).filter(|(_, tab)| *tab > 0).collect(),
             bg,
@@ -329,8 +348,17 @@ impl Shell {
             .set_watch_tg(matches!(page, Page::Telegram | Page::Home));
         self.reload_settings();
         // The program list is a harmless read: it is shown in preview too.
-        if page == Page::Apps {
+        if page == Page::Apps || page == Page::Collector {
             self.apps.load(&self.bg);
+        }
+        // The recorder screen asks the service for a recording that may
+        // be running; in preview it shows a sample instead.
+        if page == Page::Collector {
+            self.collector.enter(&self.bg);
+        }
+        // So are the site groups: one small file.
+        if page == Page::Groups {
+            self.groups.load(self.preview);
         }
         if self.preview {
             return;
@@ -585,6 +613,8 @@ impl Render for Shell {
             Page::Strategies => pages::strategies::render(self, &snap, cx).into_any_element(),
             Page::Tuning => pages::tuning::render(self, &snap, window, cx).into_any_element(),
             Page::Lists => pages::lists::render(self, window, cx).into_any_element(),
+            Page::Groups => pages::groups::render(self, window, cx).into_any_element(),
+            Page::Collector => pages::collector::render(self, window, cx).into_any_element(),
             Page::Apps => pages::apps::render(self, &snap, window, cx).into_any_element(),
             Page::Network => pages::network::render(self, window, cx).into_any_element(),
             Page::Telegram => pages::telegram::render(self, &snap, window, cx).into_any_element(),

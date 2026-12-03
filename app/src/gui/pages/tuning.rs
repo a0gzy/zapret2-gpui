@@ -70,7 +70,7 @@ pub fn render(
             theme::WARN,
         ));
     }
-    page = page.child(common_card(shell, &tune));
+    page = page.child(common_card(shell, &tune, cx));
     if tune.running {
         page = page.child(progress_card(shell, &tune, cx));
     } else {
@@ -94,8 +94,10 @@ pub fn render(
     page
 }
 
-/// Settings both kinds of run share: the extra site every check must open.
-fn common_card(shell: &Shell, tune: &TuneState) -> impl IntoElement {
+/// Settings both kinds of run share: the extra site every check must
+/// open, and whether the quick screen is skipped.
+fn common_card(shell: &Shell, tune: &TuneState, cx: &mut Context<Shell>) -> impl IntoElement {
+    let deep = shell.core.tune_deep.load(Ordering::SeqCst);
     let mut card = theme::card().child(theme::header(
         "Как это работает",
         Some(
@@ -108,6 +110,13 @@ fn common_card(shell: &Shell, tune: &TuneState) -> impl IntoElement {
         "Свой сайт для проверки",
         "Необязательно. Если указан, вариант должен открывать и его. Адрес без https://.",
         field(&shell.tuning.custom, 260.0),
+    ));
+    card = card.child(theme::setting_row(
+        "Точная проверка каждого варианта",
+        "Без быстрого отсева: каждый вариант сразу проходит полную проверку в два замера, YouTube — с загрузкой страницы. В два-три раза дольше, но надёжнее.",
+        toggle("tune-deep", deep, cx, |shell, on, _| {
+            shell.core.tune_deep.store(on, Ordering::SeqCst);
+        }),
     ));
     if tune.running {
         card = card.child(theme::faint(
@@ -130,6 +139,7 @@ fn pick_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let core = shell.core.clone();
     let include_z1 = shell.settings.autotune_include_zapret1;
     let fast = core.tune_fast.load(Ordering::SeqCst);
+    let deep = core.tune_deep.load(Ordering::SeqCst);
     let installed = crate::tuning::candidates().len();
 
     let button = match start_button(shell, "Подобрать лучшую", "tune-pick") {
@@ -146,9 +156,11 @@ fn pick_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .min_w_0()
         .child(theme::caps("ИЗ ГОТОВЫХ СТРАТЕГИЙ"))
         .child(theme::title("Подобрать лучшую", 18.0))
-        .child(theme::muted(format!(
-            "Проверит {installed} установленных стратегий: быстро все, потом точно до восьми лучших."
-        )))
+        .child(theme::muted(if deep {
+            format!("Проверит {installed} установленных стратегий, каждую точно: YouTube с загрузкой страницы, Discord, два замера.")
+        } else {
+            format!("Проверит {installed} установленных стратегий: быстро все, потом точно до восьми лучших.")
+        }))
         .child(theme::divider())
         .child(theme::setting_row(
             "Стратегии zapret1 (Flowseal)",
@@ -171,6 +183,7 @@ fn generate_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement
     let core = shell.core.clone();
     let limit = core.gen_limit.load(Ordering::SeqCst);
     let skip = core.gen_skip_tried.load(Ordering::SeqCst);
+    let deep = core.tune_deep.load(Ordering::SeqCst);
     let keys = crate::strategy_mix::all_keys();
     let total = keys.len();
     let tried = *shell.tuning.tried.get_or_insert_with(|| {
@@ -226,9 +239,10 @@ fn generate_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement
         .min_w_0()
         .child(theme::caps("НОВЫЙ КОНФИГ"))
         .child(theme::title("Создать свой конфиг", 18.0))
-        .child(theme::muted(
-            "Подбирает цепочку отдельно для YouTube, остальных сайтов, Discord и голоса из блоков готовых стратегий, потом проверяет лучшие сочетания. Около 5 секунд на вариант.",
-        ))
+        .child(theme::muted(format!(
+            "Подбирает цепочку отдельно для YouTube, остальных сайтов и Discord из блоков готовых стратегий, потом проверяет лучшие сочетания. Около {} секунд на вариант.",
+            if deep { 10 } else { 5 }
+        )))
         .child(theme::divider())
         .child(theme::setting_row(
             "Вариантов за прогон",
@@ -249,8 +263,10 @@ fn generate_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement
 fn progress_card(shell: &Shell, tune: &TuneState, cx: &mut Context<Shell>) -> impl IntoElement {
     let generate = tune.kind == TuneKind::Generate;
     let phase = match tune.phase {
+        TunePhase::Screen if generate && tune.deep => "Шаг 1 из 2 · точный подбор цепочек по группам",
         TunePhase::Screen if generate => "Шаг 1 из 2 · подбор цепочек по группам",
         TunePhase::Screen => "Шаг 1 из 2 · быстрая проверка YouTube",
+        TunePhase::Final if tune.deep && !generate => "Точная проверка каждой стратегии",
         TunePhase::Final => "Шаг 2 из 2 · точная проверка лучших",
     };
     let percent = if tune.total == 0 {

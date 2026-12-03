@@ -72,6 +72,11 @@ pub fn list_running_apps() -> Vec<AppInfo> {
     apps
 }
 
+/// Full path of the executable of a running process.
+pub fn process_path(pid: u32) -> Option<String> {
+    get_process_path(pid)
+}
+
 fn get_process_path(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;

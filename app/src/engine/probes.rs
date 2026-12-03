@@ -304,38 +304,40 @@ impl DiagnosticsReport {
 /// Diagnostics service managing active network probes.
 pub struct DiagnosticsService {
     report: Arc<RwLock<DiagnosticsReport>>,
-    client: reqwest::Client,
-    /// Redirect-limited client for IPC-supplied (untrusted) probe targets (M-6).
-    untrusted_client: reqwest::Client,
 }
 
 impl DiagnosticsService {
-    /// Creates a new instance with optimized timeouts and safe connection pooling.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(3500))
-            .connect_timeout(Duration::from_millis(2500))
-            .danger_accept_invalid_certs(false)
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .build()
-            .unwrap_or_default();
-
-        // SECURITY (M-6): untrusted probe targets get at most 2 redirects so a
-        // malicious redirect chain cannot be used to bounce requests around.
-        let untrusted_client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(3500))
-            .connect_timeout(Duration::from_millis(2500))
-            .redirect(reqwest::redirect::Policy::limited(2))
-            .danger_accept_invalid_certs(false)
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .build()
-            .unwrap_or_default();
-
         Self {
             report: Arc::new(RwLock::new(DiagnosticsReport::default())),
-            client,
-            untrusted_client,
         }
+    }
+
+    /// HTTP client for exactly one measurement.
+    ///
+    /// A probe has to open its own TCP connection and do a full TLS
+    /// handshake every time. Desync acts on the first packets of a
+    /// connection only, so a kept-alive connection (or a resumed TLS
+    /// session) keeps answering after the engine was restarted with
+    /// another strategy, or stopped: with a shared pooled client the
+    /// auto-tune measured its first candidate and then kept reporting
+    /// that same connection for all the others. Hence no idle pool, and
+    /// a new client (its own TLS session cache) per request.
+    ///
+    /// `limit_redirects`: SECURITY (M-6), untrusted probe targets get at
+    /// most 2 redirects so a malicious redirect chain cannot be used to
+    /// bounce requests around.
+    fn probe_client(limit_redirects: bool) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_millis(3500))
+            .connect_timeout(Duration::from_millis(2500))
+            .pool_max_idle_per_host(0)
+            .danger_accept_invalid_certs(false)
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+        if limit_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::limited(2));
+        }
+        builder.build().unwrap_or_default()
     }
 
     /// Retrieves current report snapshot.
@@ -351,7 +353,7 @@ impl DiagnosticsService {
         port: u16,
         url: &str,
     ) -> ProbeMetric {
-        self.measure_endpoint_with(&self.client, name, host, port, url, None)
+        self.measure_endpoint_with(&Self::probe_client(false), name, host, port, url, None)
             .await
     }
 
@@ -366,7 +368,7 @@ impl DiagnosticsService {
         port: u16,
         url: &str,
     ) -> ProbeMetric {
-        self.measure_endpoint_with(&self.untrusted_client, name, host, port, url, None)
+        self.measure_endpoint_with(&Self::probe_client(true), name, host, port, url, None)
             .await
     }
 
@@ -422,9 +424,8 @@ impl DiagnosticsService {
 
         let ip_str = target_addr.ip().to_string();
 
-        // 2. HTTPS Phase — a single connection (TCP + TLS + HTTP) via the pooled client.
-        //    NOTE: the previous explicit raw TcpStream::connect phase was removed — it
-        //    doubled every probe connection for marginal diagnostic value.
+        // 2. HTTPS phase: one new connection (TCP + TLS + HTTP); see
+        //    probe_client for why it is never a reused one.
         let http_start = Instant::now();
         // The client's 3.5 s total timeout would cut a body phase
         // short, so a deep probe gets its own per-request budget.
@@ -548,7 +549,7 @@ impl DiagnosticsService {
     /// ~140 MB/day and risks tripping YouTube's bot defenses).
     pub async fn probe_youtube_deep(&self) -> ProbeMetric {
         self.measure_endpoint_with(
-            &self.client,
+            &Self::probe_client(false),
             "YouTube / GoogleVideo",
             "www.youtube.com",
             443,
@@ -698,7 +699,7 @@ impl DiagnosticsService {
             }
         }
 
-        self.measure_endpoint_with(&self.untrusted_client, &host, &host, port, &url_str, None)
+        self.measure_endpoint_with(&Self::probe_client(true), &host, &host, port, &url_str, None)
             .await
     }
 
@@ -1001,7 +1002,7 @@ mod tests {
     async fn deep_metric_from(addr: std::net::SocketAddr) -> super::ProbeMetric {
         let diag = DiagnosticsService::new();
         diag.measure_endpoint_with(
-            &diag.client,
+            &DiagnosticsService::probe_client(false),
             "test",
             "127.0.0.1",
             addr.port(),
@@ -1051,6 +1052,48 @@ mod tests {
         let addr = spawn_test_server(TestBody::Full(4 * 1024)).await;
         let metric = deep_metric_from(addr).await;
         assert_eq!(metric.status, ProbeStatus::Operational);
+    }
+
+    /// A probe must never ride a connection left by the previous one:
+    /// the server below keeps connections alive and answers any number
+    /// of requests on each, so a pooled client would connect once.
+    #[tokio::test]
+    async fn test_every_probe_opens_a_new_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut req = Vec::new();
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            req.clear();
+                            let head = "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n";
+                            if socket.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let diag = DiagnosticsService::new();
+        let url = format!("http://{addr}/generate_204");
+        for _ in 0..3 {
+            let metric = diag.measure_endpoint("test", "127.0.0.1", addr.port(), &url).await;
+            assert_eq!(metric.http_status, Some(204));
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
     }
 
     fn screen(id: &str, status: ProbeStatus, ms: Option<u64>) -> StrategyScreenResult {
