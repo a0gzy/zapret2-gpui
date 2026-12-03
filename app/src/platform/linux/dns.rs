@@ -60,13 +60,6 @@ pub fn get_available_providers() -> Vec<DnsProviderInfo> {
             secondary: "1.0.0.1".into(),
         },
         DnsProviderInfo {
-            id: "comss".into(),
-            name: "Comss.one DNS (Анти-блокировка)".into(),
-            description: "Специальный DNS для РФ с защитой от DNS-спуфинга и блокировок РКН".into(),
-            primary: "92.223.109.31".into(),
-            secondary: "91.217.137.37".into(),
-        },
-        DnsProviderInfo {
             id: "google".into(),
             name: "Google Public DNS (8.8.8.8)".into(),
             description: "Надежный высокоскоростной глобальный резолвер от Google".into(),

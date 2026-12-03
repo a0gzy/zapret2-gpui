@@ -19,6 +19,9 @@ pub struct NetworkPage {
     custom_primary: String,
     custom_secondary: String,
     split_domain: String,
+    smart_primary: String,
+    smart_secondary: String,
+    smart_loaded: bool,
     hosts: Option<SmartHostsStatus>,
     hosts_job: Job<Result<SmartHostsStatus, String>>,
     yt_check: Job<YoutubeCheckResult>,
@@ -81,11 +84,74 @@ impl NetworkPage {
         self.poll(shared);
         self.dns_card(ui, shared);
         ui.add_space(12.0);
+        self.smart_dns_card(ui, shared);
+        ui.add_space(12.0);
         self.hosts_card(ui, shared);
         ui.add_space(12.0);
         ui.columns(2, |cols| {
             self.throttle_card(&mut cols[0], shared);
             self.speed_card(&mut cols[1], shared);
+        });
+    }
+
+    /// Smart DNS: a resolver that answers with working (proxy) addresses
+    /// for services closed from the user's side. It is stored as a custom
+    /// DNS entry named [`SMART_DNS_NAME`] and applied like any provider.
+    fn smart_dns_card(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        let saved = shared
+            .settings
+            .custom_dns
+            .iter()
+            .find(|e| e.name == SMART_DNS_NAME)
+            .cloned();
+        if !self.smart_loaded {
+            self.smart_loaded = true;
+            if let Some(entry) = &saved {
+                self.smart_primary = entry.primary.clone();
+                self.smart_secondary = entry.secondary.clone();
+            }
+        }
+        let active = saved
+            .as_ref()
+            .is_some_and(|e| shared.settings.dns_provider == format!("custom:{}", e.id));
+        let busy = self.dns_apply.busy();
+        theme::card(ui, |ui| {
+            theme::header(
+                ui,
+                "Смарт DNS",
+                Some("DNS, который отдаёт рабочие адреса сервисов, закрытых для России с их стороны: ChatGPT, Spotify, Twitch и других. Обход zapret такое не лечит — тут помогает смарт DNS. Рабочие адреса часто меняются, свежие ищите в канале ниже."),
+                |ui| {
+                    if active {
+                        theme::pill(ui, "АКТИВЕН", GOOD);
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::muted("Адреса").size(13.0));
+                theme::input(ui, &mut self.smart_primary, "Основной IP", 140.0);
+                theme::input(ui, &mut self.smart_secondary, "Запасной IP (необязательно)", 200.0);
+                let can = !busy && shared.elevated && !self.smart_primary.trim().is_empty();
+                if theme::primary_enabled(ui, can, "Применить").clicked() {
+                    let primary = self.smart_primary.trim().to_owned();
+                    let secondary = self.smart_secondary.trim().to_owned();
+                    self.applying = None;
+                    self.dns_apply
+                        .run_blocking(&shared.rt, move || apply_smart_dns(&primary, &secondary));
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::faint("Где взять рабочие адреса:"));
+                if theme::link(ui, "t.me/Inter_net_Helper").clicked() {
+                    super::telegram::open_url(SMART_DNS_CHANNEL, shared);
+                }
+            });
+            ui.label(theme::faint(
+                "Совет: выберите выше «Только заблокированные сайты» — тогда смарт DNS работает только для них, а банки и локальная сеть идут через DNS провайдера.",
+            ));
+            if !shared.elevated {
+                ui.label(RichText::new("Для смены DNS нужны права администратора.").color(WARN).size(13.0));
+            }
         });
     }
 
@@ -208,6 +274,18 @@ impl NetworkPage {
                 if let Some(id) = apply {
                     self.apply_dns(shared, id, None);
                 }
+                let known = status.active_provider_id.is_empty()
+                    || status
+                        .available_providers
+                        .iter()
+                        .any(|p| p.id == status.active_provider_id);
+                if !known {
+                    ui.label(
+                        RichText::new("Сейчас стоит DNS, которого больше нет в списке. Выберите другой или «По умолчанию».")
+                            .color(WARN)
+                            .size(13.0),
+                    );
+                }
                 if let Some(id) = remove {
                     self.dns_apply
                         .run_blocking(&shared.rt, move || dns::remove_custom_dns(&id));
@@ -322,12 +400,20 @@ impl NetworkPage {
                 ui.label(theme::muted("Источники").size(13.0));
                 let mut sources = shared.settings.smart_hosts_sources.clone();
                 let mut changed = false;
+                let mut open_url = None;
                 for source in HOST_SOURCES {
                     let mut checked = sources.iter().any(|s| s == source.id);
-                    if theme::check(ui, &mut checked, RichText::new(source.name).size(13.5))
-                        .on_hover_text(source.description)
-                        .changed()
-                    {
+                    let toggled = theme::check(ui, &mut checked, RichText::new(source.name).size(13.5))
+                        .on_hover_text(source.url)
+                        .changed();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(26.0);
+                        ui.label(theme::faint(source.description));
+                        if theme::link(ui, "откуда").on_hover_text(source.url).clicked() {
+                            open_url = Some(source.url);
+                        }
+                    });
+                    if toggled {
                         changed = true;
                         if checked {
                             sources.push(source.id.to_owned());
@@ -335,6 +421,9 @@ impl NetworkPage {
                             sources.retain(|s| s != source.id);
                         }
                     }
+                }
+                if let Some(url) = open_url {
+                    super::telegram::open_url(url, shared);
                 }
                 if changed {
                     if sources.is_empty() {
@@ -483,4 +572,30 @@ fn throttle_result(ui: &mut egui::Ui, result: &YoutubeCheckResult) {
     if let Some(node) = &result.mapping_node {
         ui.label(theme::faint(format!("Ваша нода по данным Google: {node}")));
     }
+}
+
+const SMART_DNS_NAME: &str = "Смарт DNS";
+const SMART_DNS_CHANNEL: &str = "https://t.me/Inter_net_Helper";
+
+/// Saves the smart DNS as a custom entry (replacing the previous one) and
+/// applies it. The new addresses are validated before the old entry goes.
+fn apply_smart_dns(primary: &str, secondary: &str) -> Result<DnsStatus, String> {
+    let old: Vec<String> = crate::platform::settings::load_settings()
+        .custom_dns
+        .iter()
+        .filter(|e| e.name == SMART_DNS_NAME)
+        .map(|e| e.id.clone())
+        .collect();
+    dns::add_custom_dns(SMART_DNS_NAME, primary, secondary)?;
+    let new_id = crate::platform::settings::load_settings()
+        .custom_dns
+        .iter()
+        .rev()
+        .find(|e| e.name == SMART_DNS_NAME)
+        .map(|e| e.id.clone())
+        .ok_or_else(|| "Не удалось сохранить смарт DNS".to_owned())?;
+    crate::platform::settings::update_settings(|s| {
+        s.custom_dns.retain(|e| e.id == new_id || !old.contains(&e.id));
+    })?;
+    dns::set_system_dns(&format!("custom:{new_id}"), None)
 }

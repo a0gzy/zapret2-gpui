@@ -102,7 +102,7 @@ pub struct AppSettings {
     pub dns_split_custom_domains: Vec<String>,
     pub game_filter_tcp: String,
     pub game_filter_udp: String,
-    pub dns_provider: String, // "system", "cloudflare", "google", "quad9", "comss" or "custom:<id>"
+    pub dns_provider: String, // "system", "cloudflare", "google", "quad9" or "custom:<id>"
     #[serde(default)]
     pub dns_scope: DnsScope,
     /// User-defined DNS servers (shown alongside built-in presets).

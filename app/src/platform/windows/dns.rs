@@ -5,7 +5,6 @@
 //! - Cloudflare (1.1.1.1, 1.0.0.1)
 //! - Google Public DNS (8.8.8.8, 8.8.4.4)
 //! - Quad9 Security (9.9.9.9, 149.112.112.112)
-//! - Comss.one (92.223.109.31, 91.217.137.37)
 //! - Default DHCP / ISP DNS
 
 use std::os::windows::process::CommandExt;
@@ -52,13 +51,6 @@ pub fn get_available_providers() -> Vec<DnsProviderInfo> {
             description: "Самый быстрый глобальный DNS с защитой приватности (DoH/DoT)".into(),
             primary: "1.1.1.1".into(),
             secondary: "1.0.0.1".into(),
-        },
-        DnsProviderInfo {
-            id: "comss".into(),
-            name: "Comss.one DNS (Анти-блокировка)".into(),
-            description: "Специальный DNS для РФ с защитой от DNS-спуфинга и блокировок РКН".into(),
-            primary: "92.223.109.31".into(),
-            secondary: "91.217.137.37".into(),
         },
         DnsProviderInfo {
             id: "google".into(),
