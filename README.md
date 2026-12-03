@@ -2,17 +2,17 @@
   <img src="assets/logo.png" width="96" height="96" alt="zapret2" />
 </p>
 
-<h1 align="center">zapret2-egui</h1>
+<h1 align="center">zapret2-gpui</h1>
 
 <p align="center">
-  <a href="https://github.com/a0gzy/zapret2-egui/releases/latest"><img src="https://img.shields.io/github/v/release/a0gzy/zapret2-egui?style=flat&color=brightgreen&label=Release" alt="Release" /></a>
-  <a href="https://github.com/a0gzy/zapret2-egui/releases"><img src="https://img.shields.io/github/downloads/a0gzy/zapret2-egui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
-  <a href="https://github.com/a0gzy/zapret2-egui/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/a0gzy/zapret2-egui/ci.yml?style=flat&label=CI" alt="CI" /></a>
+  <a href="https://github.com/a0gzy/zapret2-gpui/releases/latest"><img src="https://img.shields.io/github/v/release/a0gzy/zapret2-gpui?style=flat&color=brightgreen&label=Release" alt="Release" /></a>
+  <a href="https://github.com/a0gzy/zapret2-gpui/releases"><img src="https://img.shields.io/github/downloads/a0gzy/zapret2-gpui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
+  <a href="https://github.com/a0gzy/zapret2-gpui/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/a0gzy/zapret2-gpui/ci.yml?style=flat&label=CI" alt="CI" /></a>
 </p>
 
 <p align="center">
   YouTube, Discord и заблокированные сайты без VPN. Весь обход работает у вас на компьютере.<br/>
-  <a href="https://github.com/a0gzy/zapret2-egui/releases/latest"><b>Скачать последнюю версию</b></a>
+  <a href="https://github.com/a0gzy/zapret2-gpui/releases/latest"><b>Скачать последнюю версию</b></a>
 </p>
 
 <p align="center">
@@ -21,22 +21,22 @@
 
 Внутри — движок [zapret2](https://github.com/bol-van/zapret2) от bol-van. Он обманывает DPI: систему провайдера, которая разглядывает трафик и обрывает соединения с запрещёнными сайтами. Программа даёт к нему понятное окно: одна кнопка, чтобы включить обход, автоподбор стратегии под вашего провайдера и сторож, который сам переключит стратегию, если провайдер подкрутил блокировки.
 
-Это нативная версия [zapret2-gui](https://github.com/mqclass/zapret2-gui): интерфейс переписан на egui, окно открывается мгновенно и почти не ест память.
+Это нативная версия [zapret2-gui](https://github.com/mqclass/zapret2-gui): интерфейс переписан на gpui (движок интерфейса редактора Zed), без браузера внутри.
 
-> **Только отсюда.** Программа распространяется только через релизы этого репозитория. Если zapret2-egui предлагают скачать в другом месте, это не мы, внутри может быть что угодно.
+> **Только отсюда.** Программа распространяется только через релизы этого репозитория. Если zapret2-gpui предлагают скачать в другом месте, это не мы, внутри может быть что угодно.
 
 ## Быстрый старт
 
 Нужны Windows 10 или 11, 64 бита.
 
-1. Откройте [страницу релизов](https://github.com/a0gzy/zapret2-egui/releases/latest) и скачайте один из файлов:
-   - `zapret2-v<версия>-win64.zip` — архив с папкой программы. Распакуйте куда угодно, например в `C:\zapret2`;
-   - `zapret2-v<версия>-win64.exe` — то же самое одним файлом. Положите его **в отдельную пустую папку**: при первом запуске он распакует рядом с собой движок и списки.
+1. Откройте [страницу релизов](https://github.com/a0gzy/zapret2-gpui/releases/latest) и скачайте `zapret2-v<версия>-win64.zip` — архив с папкой программы. Распакуйте куда угодно, например в `C:\zapret2`.
 2. Запустите `zapret2.exe` и согласитесь на запрос прав администратора — они нужны драйверу, через который идёт обход.
-3. Нажмите **«Подобрать автоматически»** на главной. Программа по очереди проверит стратегии на вашем провайдере (обычно 5–10 минут) и предложит лучшую — нажмите «Включить эту стратегию».
-4. Готово. Включите **«Автозапуск»** в правом верхнем углу, чтобы обход включался сам при входе в Windows.
+3. Нажмите **«Подобрать»** на главной, затем **«Подобрать лучшую»**. Программа по очереди проверит стратегии на вашем провайдере (обычно 5–10 минут) и предложит лучшую — нажмите «Включить эту стратегию».
+4. Готово. Включите **«Запускать при входе в Windows»** в «Настройки → Программа», чтобы обход включался сам.
 
-Крестик сворачивает окно в трей, обход при этом продолжает работать. Полностью выключить программу — «Выход» в меню значка в трее.
+Крестик сворачивает окно в трей, обход при этом продолжает работать. Полностью выключить программу — «Выход» в меню значка в трее или в «Настройки → Программа».
+
+> Снимки экрана ниже сделаны со старого окна; новое выглядит иначе, набор возможностей тот же.
 
 Если какой-то сайт всё равно не открывается: добавьте его домен на вкладке «Списки доменов», впишите его как «Свой сайт для проверки» и запустите подбор ещё раз, или нажмите «Почему не открывается сайт?» на вкладке «Диагностика».
 
@@ -123,14 +123,14 @@
 Нужны Rust stable и C/C++ toolchain (MSVC из Visual Studio Build Tools или MinGW-w64).
 
 ```powershell
-git clone https://github.com/a0gzy/zapret2-egui.git
-cd zapret2-egui
-powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1
+git clone https://github.com/a0gzy/zapret2-gpui.git
+cd zapret2-gpui
+powershell -ExecutionPolicy Bypass -File scripts\build_gpui.ps1
 ```
 
-Скрипт скачает движок (`setup_binaries.ps1`, закреплённые релизы со сверкой SHA256), соберёт DLL скрытого драйвера, программу и положит в `dist\` портативный архив, однофайловый exe и `SHA256SUMS.txt`. Без Visual Studio сборка идёт через GNU-тулчейн Rust и MinGW-w64: `-MingwBin <путь к mingw64\bin>`.
+Скрипт скачает движок (`setup_binaries.ps1`, закреплённые релизы со сверкой SHA256), соберёт DLL скрытого драйвера, программу и положит в `dist\gpui\` папку программы, портативный архив и `SHA256SUMS.txt`. Без Visual Studio сборка идёт через GNU-тулчейн Rust и MinGW-w64: `-MingwBin <путь к mingw64\bin>`; компилятор шейдеров из Windows SDK при этом заменяет `tools\fxc-shim`. Прежнее окно на egui собирается `scripts\build_dist.ps1`.
 
-Релиз: поднимите версию в `app/Cargo.toml` и запушьте тег `v<версия>` — GitHub Actions соберёт `dist\` и опубликует релиз, а установленные копии программы предложат обновиться.
+Релиз: поднимите версию в `app/Cargo.toml` и запушьте тег `v<версия>` — GitHub Actions соберёт архив и опубликует релиз, а установленные копии программы предложат обновиться.
 
 Ключи запуска:
 
@@ -146,7 +146,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1
 
 ## Нашли баг?
 
-[Создайте обращение](https://github.com/a0gzy/zapret2-egui/issues/new/choose). Самое полезное, что можно приложить: версию программы, вашего провайдера, лог автоподбора и диагностический пакет с вкладки «Диагностика».
+[Создайте обращение](https://github.com/a0gzy/zapret2-gpui/issues/new/choose). Самое полезное, что можно приложить: версию программы, вашего провайдера, лог автоподбора и диагностический пакет с вкладки «Диагностика».
 
 ## Спасибо
 

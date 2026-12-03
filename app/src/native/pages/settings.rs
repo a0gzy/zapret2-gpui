@@ -397,7 +397,7 @@ impl SettingsPage {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (label, url) in [
-                    ("Репозиторий программы", "https://github.com/a0gzy/zapret2-egui"),
+                    ("Репозиторий программы", "https://github.com/a0gzy/zapret2-gpui"),
                     ("zapret2-gui (основа)", "https://github.com/mqclass/zapret2-gui"),
                     ("zapret2 (bol-van)", "https://github.com/bol-van/zapret2"),
                     ("Пресеты Flowseal", "https://github.com/Flowseal/zapret-discord-youtube"),
