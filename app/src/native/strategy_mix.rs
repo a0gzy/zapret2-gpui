@@ -553,11 +553,22 @@ impl Recipe {
             "--lua-init=@zapret-lib.lua".into(),
             "--lua-init=@zapret-antidpi.lua".into(),
         ];
+        let mut defined: Vec<&str> = Vec::new();
         for (name, file) in BLOBS {
             if bin_dir.join(file).is_file() {
                 args.push(format!("--blob={name}:@{file}"));
+                defined.push(name);
             }
         }
+        // A group may carry the chain of a Flowseal strategy: its payloads
+        // have names of their own.
+        let group_chains: Vec<&Chain> = groups
+            .groups
+            .iter()
+            .filter(|g| g.active())
+            .filter_map(|g| g.chain.as_ref())
+            .collect();
+        args.extend(crate::engine::flowseal2::blob_args(&group_chains, bin_dir, &defined));
         // QUIC of the listed sites.
         args.extend([
             "--new=quic".into(),
@@ -818,6 +829,67 @@ mod tests {
             }
         }
         println!("checked {checked} configs, rejected {}", failed.len());
+        assert!(failed.is_empty(), "the engine rejects:\n{}", failed.join("\n"));
+    }
+
+    /// Manual: a group may take the TLS chain of any Flowseal strategy;
+    /// the config built with it must pass the engine's dry run (payloads
+    /// the chain names get defined, the chain is valid in a group).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn engine_accepts_flowseal_chains_in_groups() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bin_dir = repo.join("bin");
+        let lists_dir = repo.join("lists");
+        let exe = bin_dir.join("winws2.exe");
+        assert!(exe.is_file(), "no engine at {}", exe.display());
+        let named = crate::engine::flowseal2::tls_chains();
+        assert!(named.len() >= 8, "only {} named chains", named.len());
+        let mut failed: Vec<String> = Vec::new();
+        for known in &named {
+            let mut groups = SiteGroups::default();
+            let id = groups.add("G").unwrap();
+            groups.add_items(&id, "example.com 162.249.72.0/24").unwrap();
+            assert!(crate::site_groups::chain_storable(&known.chain), "{} would be dropped on save: {:?}", known.label(), known.chain);
+            groups.get_mut(&id).unwrap().chain = Some(known.chain.clone());
+            // What is saved must come back the same: an instance the
+            // group storage would drop is not offered.
+            let mut args = Recipe::baseline().build(&bin_dir, &lists_dir, &[], &groups);
+            assert!(args.iter().any(|a| a == &format!("--lua-desync={}", known.chain[0])), "{}", known.label());
+            crate::engine::supervisor::Supervisor::fix_leading_new(&mut args);
+            let run = || {
+                std::process::Command::new(&exe)
+                    .arg("--dry-run")
+                    .args(&args)
+                    .current_dir(&bin_dir)
+                    .env("__COMPAT_LAYER", "RunAsInvoker")
+                    .output()
+                    .expect("engine did not start")
+            };
+            // Started many times in a row, the engine now and then exits at
+            // once with no output; a real rejection repeats.
+            let mut output = run();
+            for _ in 0..2 {
+                if output.status.success() {
+                    break;
+                }
+                output = run();
+            }
+            if !output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+                let tail: Vec<&str> = text.lines().rev().take(3).collect();
+                if failed.is_empty() {
+                    println!("ARGS-BEGIN
+{}
+ARGS-END
+{text}", args.join("
+"));
+                }
+                failed.push(format!("{}: {}", known.label(), tail.join(" | ")));
+            }
+        }
+        println!("checked {} named chains, rejected {}", named.len(), failed.len());
         assert!(failed.is_empty(), "the engine rejects:\n{}", failed.join("\n"));
     }
 

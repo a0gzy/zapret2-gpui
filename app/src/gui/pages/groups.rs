@@ -9,6 +9,7 @@ use crate::platform::process::LuaStrategy;
 use crate::shell::Shell;
 use crate::site_groups::{SiteGroup, SiteGroups, PRESETS};
 use crate::strategy_grid::History;
+use crate::engine::flowseal2::NamedChain;
 use crate::strategy_mix::{self, Chain, Slot};
 use crate::theme::{self, color};
 
@@ -23,6 +24,8 @@ pub struct State {
     selected: Option<String>,
     /// Chains offered to a group: the best known ones first.
     options: Vec<Chain>,
+    /// Chains of the Flowseal strategies, offered under their names.
+    named: Vec<NamedChain>,
     new_name: Entity<InputState>,
     new_item: Entity<InputState>,
 }
@@ -33,6 +36,7 @@ impl State {
             set: SiteGroups::default(),
             selected: None,
             options: Vec::new(),
+            named: Vec::new(),
             new_name: new_input("Название: игра, сервис, работа", window, cx),
             new_item: new_input("Домены и IP через пробел или запятую", window, cx),
         }
@@ -54,7 +58,14 @@ impl State {
         if self.selected.is_none() {
             self.selected = self.set.groups.first().map(|g| g.id.clone());
         }
-        self.options = chain_options(&self.set);
+        self.named = crate::engine::flowseal2::tls_chains();
+        self.named.retain(|n| crate::site_groups::chain_storable(&n.chain));
+        // What a strategy already offers under its name is not repeated
+        // in the technical list.
+        self.options = chain_options(&self.set)
+            .into_iter()
+            .filter(|chain| self.named.iter().all(|n| &n.chain != chain))
+            .collect();
     }
 }
 
@@ -218,9 +229,18 @@ fn intro_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         ))
 }
 
-fn chain_text(group: &SiteGroup) -> String {
+/// A chain as the user knows it: the name of the Flowseal strategy it
+/// comes from, or its short technical form.
+fn chain_label(named: &[NamedChain], chain: &Chain) -> String {
+    match named.iter().find(|n| &n.chain == chain) {
+        Some(known) => known.label(),
+        None => strategy_mix::label(chain),
+    }
+}
+
+fn chain_text(named: &[NamedChain], group: &SiteGroup) -> String {
     match &group.chain {
-        Some(chain) => strategy_mix::label(chain),
+        Some(chain) => chain_label(named, chain),
         None => "как у остальных сайтов".to_owned(),
     }
 }
@@ -269,7 +289,7 @@ fn group_card(
                 .child(state_pill)
                 .child(theme::faint(format!(
                     "записей: {count} · цепочка: {}{}",
-                    chain_text(group),
+                    chain_text(&shell.groups.named, group),
                     group.last_ms.map_or_else(String::new, |ms| format!(" · {ms} мс"))
                 ))),
         )
@@ -374,33 +394,50 @@ fn group_card(
             .font_weight(FontWeight::MEDIUM)
             .child("Цепочка обхода"),
     );
-    let mut chains = div().flex().flex_wrap().gap_2();
-    let choices = std::iter::once(None).chain(shell.groups.options.iter().cloned().map(Some));
-    for (n, choice) in choices.enumerate() {
+    // One button per choice; `n` keeps the ids apart across the rows.
+    let mut n = 0;
+    let mut choice_button = |label: String, choice: Option<Chain>, cx: &mut Context<Shell>| {
+        n += 1;
         let active = group.chain == choice;
-        let label = match &choice {
-            Some(chain) => strategy_mix::label(chain),
-            None => "Как у остальных сайтов".to_owned(),
-        };
         let chain_id = id.clone();
-        chains = chains.child(
-            theme::segment(label, active)
-                .id(("group-chain", index * 100 + n))
-                .when(!active, |item| item.bg(color(theme::RAISED)))
-                .when(active, |item| item.border_1().border_color(color(theme::accent())))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    if let Some(group) = shell.groups.set.get_mut(&chain_id) {
-                        if group.chain != choice {
-                            group.chain = choice.clone();
-                            group.last_ms = None;
-                        }
+        theme::segment(label, active)
+            .id(("group-chain", index * 100 + n))
+            .when(!active, |item| item.bg(color(theme::RAISED)))
+            .when(active, |item| item.border_1().border_color(color(theme::accent())))
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if let Some(group) = shell.groups.set.get_mut(&chain_id) {
+                    if group.chain != choice {
+                        group.chain = choice.clone();
+                        group.last_ms = None;
                     }
-                    commit(shell);
-                    cx.notify();
-                })),
-        );
+                }
+                commit(shell);
+                cx.notify();
+            }))
+    };
+    card = card.child(
+        div()
+            .flex()
+            .child(choice_button("Как у остальных сайтов".to_owned(), None, cx)),
+    );
+    if !shell.groups.named.is_empty() {
+        let mut named = div().flex().flex_wrap().gap_2();
+        for known in &shell.groups.named {
+            named = named.child(choice_button(known.label(), Some(known.chain.clone()), cx));
+        }
+        card = card
+            .child(theme::faint("Как в стратегии Flowseal (её цепочка для сайтов из списков):"))
+            .child(named);
     }
-    card = card.child(chains);
+    if !shell.groups.options.is_empty() {
+        let mut technical = div().flex().flex_wrap().gap_2();
+        for chain in &shell.groups.options {
+            technical = technical.child(choice_button(strategy_mix::label(chain), Some(chain.clone()), cx));
+        }
+        card = card
+            .child(theme::faint("Цепочки генератора и готовых конфигов zapret2:"))
+            .child(technical);
+    }
     if let Some(chain) = &group.chain {
         card = card.child(theme::mono(chain.join("  ")).text_size(px(11.5)).text_color(color(theme::TEXT_3)));
     }

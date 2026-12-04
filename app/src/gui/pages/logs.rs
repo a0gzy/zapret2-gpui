@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, ClipboardItem, Context, Entity, Window};
 
@@ -12,6 +12,8 @@ use crate::backend::{Link, Snapshot};
 use crate::engine::supervisor::LogEntry;
 use crate::shell::Shell;
 use crate::theme;
+
+use super::{field, new_input, text_of};
 
 pub struct State {
     view: Entity<TextareaState>,
@@ -21,23 +23,42 @@ pub struct State {
     follow: bool,
     /// New lines wait while the user holds a selection.
     held: bool,
+    /// Search field: only the lines that contain the text are shown.
+    search: Entity<InputState>,
+    /// The search text the view was built with (lower case).
+    applied: String,
+    /// Lines that passed the search.
+    matched: usize,
 }
 
 impl State {
     pub fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let search = new_input("Поиск по журналу", window, cx);
+        // Typing filters at once: redraw the screen on every change.
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
             view: cx.new(|cx| TextareaState::new(window, cx)),
             shown: None,
             follow: true,
             held: false,
+            search,
+            applied: String::new(),
+            matched: 0,
         }
     }
 }
 
-/// The whole log as text, one entry per line.
-fn log_text(logs: &[LogEntry]) -> String {
+/// The log as text, one entry per line. With a search text (lower
+/// case) only the lines that contain it, in any letter case; returns the
+/// text and how many lines it has.
+fn log_text(logs: &[LogEntry], query: &str) -> (String, usize) {
     let mut text = String::with_capacity(logs.len() * 80);
+    let mut lines = 0;
     for entry in logs {
+        if !query.is_empty() && !entry.message.to_lowercase().contains(query) {
+            continue;
+        }
+        lines += 1;
         let mark = match entry.level.as_str() {
             "error" | "stderr" => "ОШИБКА  ",
             "warn" => "ВНИМАНИЕ  ",
@@ -51,14 +72,16 @@ fn log_text(logs: &[LogEntry]) -> String {
         text.push_str(mark);
         text.push_str(entry.message.trim_end());
     }
-    text
+    (text, lines)
 }
 
 /// Puts the current log into the view unless the user is selecting text.
 fn sync(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut Context<Shell>) {
     let preview = shell.preview;
+    let query = text_of(&shell.logs.search, cx).to_lowercase();
     let state = &mut shell.logs;
-    if state.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &snap.logs)) {
+    let searched = query != state.applied;
+    if !searched && state.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &snap.logs)) {
         return;
     }
     // Layout checks (--preview) talk to no service: show sample lines.
@@ -81,14 +104,20 @@ fn sync(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut Contex
         &snap.logs
     };
     let selecting = !state.view.read(cx).selected_range().is_empty();
-    if selecting && state.shown.is_some() {
+    // A new search text is applied at once, selection or not.
+    if selecting && state.shown.is_some() && !searched {
         state.held = true;
         return;
     }
-    let text = log_text(logs);
+    let (text, matched) = log_text(logs, &query);
+    state.matched = matched;
+    state.applied = query;
     let follow = state.follow;
     state.view.update(cx, |view, cx| {
         let y = view.scroll_y_f64();
+        if searched {
+            view.set_selected_range(0..0, cx);
+        }
         view.set_value(text, window, cx);
         // Clamped to the content after layout: a huge offset is the end.
         view.set_scroll_y_f64(if follow { -1.0e9 } else { y }, cx);
@@ -110,8 +139,10 @@ pub fn render(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut 
             Link::Online(_) => "Журнал пуст.".to_owned(),
             _ => "Служба не запущена: журнал появится, когда вы включите обход.".to_owned(),
         }
-    } else {
+    } else if state.applied.is_empty() {
         format!("Строк: {total}. Текст можно выделить мышью и скопировать Ctrl+C.")
+    } else {
+        format!("Найдено строк: {} из {total}.", state.matched)
     };
 
     let follow = state.follow;
@@ -127,6 +158,7 @@ pub fn render(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut 
                 .flex_none()
                 .items_center()
                 .gap_2()
+                .child(field(&state.search, 220.0))
                 .child(
                     theme::segment("Следить за новыми", follow)
                         .id("logs-follow")

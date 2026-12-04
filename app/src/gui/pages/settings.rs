@@ -84,7 +84,7 @@ pub fn render(shell: &mut Shell, snap: &Snapshot, cx: &mut Context<Shell>) -> im
         cx,
     ));
     match super::tab_of(shell) {
-        0 => page.child(behaviour_card(shell, snap, cx)),
+        0 => page.child(filters_card(shell, cx)).child(behaviour_card(shell, snap, cx)),
         1 => page.child(maintenance_card(shell, snap, cx)),
         _ => page
             .child(updates_card(shell, cx))
@@ -527,4 +527,88 @@ fn updates_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         }
     }
     card
+}
+
+/// IP-list mode and the game filter: the two switches Flowseal keeps in
+/// service.bat. Both change what a strategy is applied to, not how.
+fn filters_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+    use crate::engine::supervisor::IpsetMode;
+    use crate::platform::settings::SplitTunnelMode;
+
+    /// Port spec that matches nothing useful: how Flowseal switches one
+    /// half of the game filter off.
+    const OFF_PORT: &str = "12";
+    const GAME_PORTS: &str = "1024-65535";
+
+    let s = &shell.settings;
+    let mut ipset = theme::segments();
+    for (index, (mode, label)) in [
+        (IpsetMode::None, "Выключен"),
+        (IpsetMode::Loaded, "По списку"),
+        (IpsetMode::Any, "Любой IP"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ipset = ipset.child(
+            theme::segment(label, s.ipset_mode == mode)
+                .id(("set-ipset", index))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.update_settings(|s| s.ipset_mode = mode);
+                    restart_for_setting(shell);
+                    cx.notify();
+                })),
+        );
+    }
+    let ipset_hint = match s.ipset_mode {
+        IpsetMode::None => "Сейчас: обход только для сайтов из списков доменов. Адреса из IP-списка не трогаются (так у Flowseal по умолчанию).",
+        IpsetMode::Loaded => "Сейчас: кроме сайтов из списков доменов, обход применяется к адресам из IP-списка (ipset-all.txt: Cloudflare и другие хостинги).",
+        IpsetMode::Any => "Сейчас: обход применяется ко всем адресам на портах стратегии. Открывает больше всего, но может мешать сайтам и играм, которым обход не нужен.",
+    };
+
+    // 0 = off, 1 = TCP and UDP, 2 = TCP only, 3 = UDP only.
+    let game = if s.split_tunnel_mode != SplitTunnelMode::GameMode {
+        0
+    } else if s.game_filter_udp == OFF_PORT {
+        2
+    } else if s.game_filter_tcp == OFF_PORT {
+        3
+    } else {
+        1
+    };
+    let mut games = theme::segments();
+    for (index, label) in ["Выключен", "TCP и UDP", "Только TCP", "Только UDP"].into_iter().enumerate() {
+        games = games.child(
+            theme::segment(label, game == index)
+                .id(("set-game", index))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.update_settings(|s| {
+                        if index == 0 {
+                            if s.split_tunnel_mode == SplitTunnelMode::GameMode {
+                                s.split_tunnel_mode = SplitTunnelMode::Full;
+                            }
+                            return;
+                        }
+                        s.split_tunnel_mode = SplitTunnelMode::GameMode;
+                        s.game_filter_tcp = if index == 3 { OFF_PORT } else { GAME_PORTS }.to_owned();
+                        s.game_filter_udp = if index == 2 { OFF_PORT } else { GAME_PORTS }.to_owned();
+                    });
+                    restart_for_setting(shell);
+                    cx.notify();
+                })),
+        );
+    }
+
+    theme::card()
+        .child(theme::header(
+            "К чему применяется обход",
+            Some("Два переключателя из service.bat Flowseal. Действуют на стратегии Flowseal и на свои конфиги с ipset-all.txt.".into()),
+            None,
+        ))
+        .child(theme::setting_row("IP-список", ipset_hint, ipset))
+        .child(theme::setting_row(
+            "Игровой фильтр",
+            "Добавляет в обход игровые порты 1024–65535 для адресов из IP-списка: нужен, если игра не подключается к серверам. С IP-списком «Выключен» ничего не делает.",
+            games,
+        ))
 }

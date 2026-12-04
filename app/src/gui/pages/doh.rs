@@ -98,11 +98,12 @@ pub fn poll(shell: &mut Shell) {
         shell.network.doh.config = DohConfig::load();
     }
     let state = &shell.network.doh;
-    let due = state.last_poll.is_none_or(|at| at.elapsed() >= POLL);
     // Also while it is switched on but not up yet: at the service start
     // the autostart takes a few seconds (longer at boot, before the
     // network), and the screen must catch the moment it comes up.
     let waiting = state.config.enabled && !state.status.running;
+    let every = if waiting { Duration::from_secs(1) } else { POLL };
+    let due = state.last_poll.is_none_or(|at| at.elapsed() >= every);
     if (state.status.running || waiting) && due && !state.action.busy() {
         let bg = shell.bg.clone();
         shell.network.doh.request(&bg);
@@ -423,7 +424,7 @@ fn main_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 .child(theme::faint(if status.last_error.is_some() {
                     "Служба повторяет попытки первые минуты после старта; причина ниже. Можно включить переключателем вручную."
                 } else {
-                    "Служба включает смарт DNS. После загрузки Windows это может занять до пары минут: ждём сеть."
+                    "Служба включает смарт DNS: обычно это несколько секунд. Сразу после загрузки Windows дольше, пока не появится сеть."
                 })),
         );
     } else {

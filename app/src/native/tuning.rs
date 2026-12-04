@@ -128,11 +128,6 @@ pub fn candidates() -> Vec<String> {
     out
 }
 
-/// zapret1 = the Flowseal presets on the winws engine.
-pub fn is_zapret1(id: &str) -> bool {
-    ZAPRET1_CANDIDATES.contains(&id)
-}
-
 fn custom_target() -> Option<String> {
     let target = settings::load_settings().autotune_custom_target;
     let target = target.trim();
@@ -670,14 +665,11 @@ impl Core {
             let mut tune = self.tune.lock();
             tune.priority = list.iter().enumerate().map(|(i, id)| (id.clone(), i)).collect();
         }
-        let z1 = list.iter().filter(|id| is_zapret1(id)).count();
         self.tune_log(
             LogLevel::Info,
             format!(
-                "Кандидатов: {} (zapret2: {}, zapret1: {}){}",
+                "Кандидатов: {}{}",
                 list.len(),
-                list.len() - z1,
-                z1,
                 custom
                     .as_deref()
                     .map_or_else(String::new, |c| format!(". Свой сайт: {c}"))
@@ -1471,12 +1463,12 @@ impl Core {
             results: vec![
                 sample("zapret2-ru-ultimate", "zapret2 РФ Ultimate (пример)", ProbeStatus::Operational, ProbeStatus::Operational, 6, 140),
                 sample("tspu-max", "tspu-max (пример)", ProbeStatus::Operational, ProbeStatus::Degraded, 5, 210),
-                sample("flowseal-alt", "Flowseal ALT (пример)", ProbeStatus::Degraded, ProbeStatus::Operational, 5, 180),
+                sample("fs2-alt", "Flowseal ALT (пример)", ProbeStatus::Degraded, ProbeStatus::Operational, 5, 180),
             ],
             ..TuneState::default()
         };
         let lines = [
-            (LogLevel::Info, "Кандидатов: 38 (zapret2: 34, zapret1: 4)"),
+            (LogLevel::Info, "Кандидатов: 26"),
             (LogLevel::Info, "Шаг 1: быстрая проверка YouTube на каждой стратегии"),
             (LogLevel::Good, "zapret2 РФ Ultimate: YouTube работает 132 мс"),
             (LogLevel::Bad, "yt4k: YouTube недоступен"),

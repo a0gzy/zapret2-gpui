@@ -178,7 +178,7 @@ fn setup_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement {
 fn strategies_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let families: [(&str, fn(&crate::platform::process::LuaStrategy) -> bool); 3] = [
         ("Flowseal", |s| s.category == "flowseal2"),
-        ("zapret2 и kinlay0", |s| s.category != "flowseal2" && s.category != "flowseal" && s.category != "custom"),
+        ("zapret2", |s| s.category != "flowseal2" && s.category != "flowseal" && s.category != "custom"),
         ("Свои", |s| s.category == "custom"),
     ];
     let mut quick = div().flex().flex_wrap().gap_2();
@@ -513,8 +513,10 @@ fn results_card(shell: &mut Shell, state: &TestState, cx: &mut Context<Shell>) -
         actions = actions.child(
             theme::button("Открыть отчёт")
                 .id("ct-report")
-                .on_click(cx.listener(move |_, _, _, _| {
-                    let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+                .on_click(cx.listener(move |shell, _, _, _| {
+                    if let Err(error) = crate::platform::open_in_shell(&path) {
+                        shell.err(error);
+                    }
                 })),
         );
     }

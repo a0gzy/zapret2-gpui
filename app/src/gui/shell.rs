@@ -88,6 +88,25 @@ impl Page {
             .find(|page| format!("{page:?}").eq_ignore_ascii_case(name))
     }
 
+    /// Anchor of docs/GUIDE.md that describes this screen.
+    pub fn guide_section(self) -> &'static str {
+        match self {
+            Page::Home => "home",
+            Page::Strategies => "strategies",
+            Page::Tuning => "tuning",
+            Page::ConfigTest => "configtest",
+            Page::Lists => "lists",
+            Page::Groups => "groups",
+            Page::Collector => "collector",
+            Page::Apps => "apps",
+            Page::Network => "network",
+            Page::Telegram => "start",
+            Page::Diagnostics => "diagnostics",
+            Page::Logs => "logs",
+            Page::Settings => "settings",
+        }
+    }
+
     fn icon(self) -> IconName {
         match self {
             Page::Home => IconName::LayoutDashboard,
@@ -132,6 +151,10 @@ struct Toast {
     text: SharedString,
     born: Instant,
 }
+
+/// Strategy a fresh install starts with, and the one that replaces a
+/// remembered strategy that is no longer offered.
+pub const DEFAULT_STRATEGY: &str = "fs2-alt14";
 
 /// One background operation owned by a screen: the screen starts it,
 /// shows a busy state while it runs and takes the result exactly once.
@@ -316,13 +339,28 @@ impl Shell {
             dirty,
             core: core.clone(),
         };
-        let settings = crate::platform::settings::load_settings();
+        let mut settings = crate::platform::settings::load_settings();
+        let strategies = crate::platform::process::discover_strategies().unwrap_or_default();
+        // The strategy remembered from an earlier version may be one that
+        // is no longer offered (zapret1, kinlay0, retired presets): the
+        // default takes its place, so "switch on" starts something that
+        // is in the list.
+        let known = |id: &str| strategies.iter().any(|s| s.id == id);
+        let gone = settings.last_strategy_id.as_deref().is_some_and(|id| !known(id));
+        if gone && known(DEFAULT_STRATEGY) {
+            if !preview {
+                let _ = crate::platform::settings::update_settings(|s| {
+                    s.last_strategy_id = Some(DEFAULT_STRATEGY.to_owned());
+                });
+            }
+            settings.last_strategy_id = Some(DEFAULT_STRATEGY.to_owned());
+        }
         let mut shell = Self {
             core,
             page,
             elevated: preview || crate::platform::is_elevated().unwrap_or(false),
             preview,
-            strategies: crate::platform::process::discover_strategies().unwrap_or_default(),
+            strategies,
             tuning: pages::tuning::State::new(&settings, window, cx),
             network: pages::network::State::new(window, cx),
             telegram: pages::telegram::State::new(window, cx),
@@ -553,6 +591,33 @@ impl Shell {
             .border_color(color(theme::BORDER_SOFT))
             .child(nav)
             .child(div().flex_1())
+            .child(
+                // The guide, opened in the browser at this screen's section.
+                div()
+                    .id("sidebar-guide")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .mb_3()
+                    .h(px(36.0))
+                    .rounded(px(9.0))
+                    .text_size(px(14.0))
+                    .text_color(color(theme::TEXT_2))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::TEXT)))
+                    .on_click(cx.listener(|shell, _, _, _| {
+                        if shell.preview {
+                            return;
+                        }
+                        if let Err(error) = crate::guide::open(shell.page.guide_section()) {
+                            shell.err(error);
+                        }
+                    }))
+                    .child(Icon::new(IconName::BookOpen).size_4().text_color(color(theme::TEXT_3)))
+                    .child(div().flex_1().child("Справка"))
+                    .child(div().text_color(color(theme::TEXT_3)).child("?")),
+            )
             .child(
                 div()
                     .px_3()

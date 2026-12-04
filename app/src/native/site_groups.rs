@@ -398,6 +398,11 @@ pub struct AddReport {
     pub rejected: Vec<String>,
 }
 
+/// True when a chain survives saving: every instance is a safe token.
+pub fn chain_storable(chain: &Chain) -> bool {
+    !chain.is_empty() && chain.iter().all(|i| valid_instance(i))
+}
+
 /// A desync instance that is safe to put after `--lua-desync=`: one
 /// token, no argument break-outs.
 fn valid_instance(instance: &str) -> bool {

@@ -137,7 +137,6 @@ fn start_button(shell: &Shell, label: &'static str, id: &'static str) -> Result<
 
 fn pick_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let core = shell.core.clone();
-    let include_z1 = shell.settings.autotune_include_zapret1;
     let fast = core.tune_fast.load(Ordering::SeqCst);
     let deep = core.tune_deep.load(Ordering::SeqCst);
     let installed = crate::tuning::candidates().len();
@@ -162,13 +161,6 @@ fn pick_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             format!("Проверит {installed} установленных стратегий: быстро все, потом точно до восьми лучших.")
         }))
         .child(theme::divider())
-        .child(theme::setting_row(
-            "Стратегии zapret1 (Flowseal)",
-            "Добавить в проверку пресеты на движке winws. Идут после всех zapret2.",
-            toggle("tune-z1", include_z1, cx, |shell, on, _| {
-                shell.update_settings(|s| s.autotune_include_zapret1 = on);
-            }),
-        ))
         .child(theme::setting_row(
             "Остановиться на идеальном результате",
             "Не проверять остальных финалистов, когда один прошёл все проверки.",
@@ -343,7 +335,7 @@ fn summary_card(
         } else if generate {
             "В этом прогоне рабочего конфига не нашлось. Запустите ещё раз: с галочкой «Пропускать уже испробованные» программа возьмёт следующие варианты."
         } else {
-            "Ни одна стратегия не прошла проверку. Попробуйте создать свой конфиг или включить в подбор стратегии zapret1."
+            "Ни одна стратегия не прошла проверку. Попробуйте блок «Создать свой конфиг» рядом."
         };
         return theme::banner(
             if tune.cancelled { "Остановлено" } else { "Подходящего варианта нет" },

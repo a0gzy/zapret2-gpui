@@ -247,7 +247,7 @@ fn mode_card(shell: &Shell, mode: AppSplitMode, cx: &mut Context<Shell>) -> impl
             segments,
         ))
         .child(theme::faint(
-            "Разделение работает на стратегиях zapret2 (Lua-пресеты, Ultimate и созданные конфиги). На стратегиях zapret1 (Flowseal) оно не действует.",
+            "Разделение работает на стратегиях zapret2 (Lua-пресеты, Ultimate и созданные конфиги).",
         ))
         .when(!shell.elevated, |card| {
             card.child(theme::faint("Список запущенных программ неполный без прав администратора."))

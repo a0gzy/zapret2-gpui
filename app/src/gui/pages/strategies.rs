@@ -10,21 +10,14 @@ use crate::shell::{Page, Shell, Slot};
 use crate::theme::{self, color};
 
 /// Groups in display order with their captions.
-const FAMILIES: [(&str, fn(&LuaStrategy) -> bool); 5] = [
-    ("zapret2", |s| {
-        s.category != "custom"
-            && s.category != "flowseal"
-            && s.category != "flowseal2"
-            && !s.id.starts_with("kinlay0-")
-    }),
+const FAMILIES: [(&str, fn(&LuaStrategy) -> bool); 3] = [
     ("Flowseal", |s| s.category == "flowseal2"),
-    ("kinlay0", |s| s.category != "custom" && s.id.starts_with("kinlay0-")),
-    ("zapret1 · Flowseal", |s| s.category == "flowseal"),
+    ("zapret2", |s| s.category != "custom" && s.category != "flowseal2"),
     ("Свои конфиги", |s| s.category == "custom"),
 ];
 
 /// Index of the Flowseal tab in FAMILIES.
-const FLOWSEAL_TAB: usize = 1;
+const FLOWSEAL_TAB: usize = 0;
 
 #[derive(Default)]
 pub struct State {
@@ -159,7 +152,7 @@ fn flowseal_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement
             modes,
         ))
         .child(theme::faint(
-            "Игровой фильтр Flowseal включается режимом «Игровой» в настройках обхода (порты оттуда же).",
+            "Игровой фильтр и режим IP-списка (выключен, по списку, любой IP) — в «Настройки → Обход».",
         ));
     if let Some(report) = &shell.strategies_page.last {
         for (file, reason) in report.rejected.iter().take(6) {
