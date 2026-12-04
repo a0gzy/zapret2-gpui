@@ -242,10 +242,19 @@ pub struct AppSettings {
     /// open (e.g. a site the user cares about). Empty = YouTube/Discord only.
     #[serde(default)]
     pub autotune_custom_target: String,
+    /// Flowseal zapret2 strategies: YouTube WS mode ("disabled", "ws-fake",
+    /// "ws-disorder", "ws-disorder2"), as service.bat item 7. Default as
+    /// upstream: ws-disorder.
+    #[serde(default = "default_flowseal_youtube_ws")]
+    pub flowseal_youtube_ws: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_flowseal_youtube_ws() -> String {
+    "ws-disorder".to_string()
 }
 
 fn default_watchdog_interval() -> u64 {
@@ -308,6 +317,7 @@ impl Default for AppSettings {
             classifier_session: None,
             autotune_include_zapret1: false,
             autotune_custom_target: String::new(),
+            flowseal_youtube_ws: default_flowseal_youtube_ws(),
         }
     }
 }

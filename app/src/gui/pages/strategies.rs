@@ -4,19 +4,170 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, FontWeight};
 
 use crate::backend::Snapshot;
+use crate::engine::flowseal2::{self, SourceInfo, UpdateReport, YoutubeWs};
 use crate::platform::process::LuaStrategy;
-use crate::shell::{Page, Shell};
+use crate::shell::{Page, Shell, Slot};
 use crate::theme::{self, color};
 
 /// Groups in display order with their captions.
-const FAMILIES: [(&str, fn(&LuaStrategy) -> bool); 4] = [
+const FAMILIES: [(&str, fn(&LuaStrategy) -> bool); 5] = [
     ("zapret2", |s| {
-        s.category != "custom" && s.category != "flowseal" && !s.id.starts_with("kinlay0-")
+        s.category != "custom"
+            && s.category != "flowseal"
+            && s.category != "flowseal2"
+            && !s.id.starts_with("kinlay0-")
     }),
+    ("Flowseal", |s| s.category == "flowseal2"),
     ("kinlay0", |s| s.category != "custom" && s.id.starts_with("kinlay0-")),
     ("zapret1 · Flowseal", |s| s.category == "flowseal"),
     ("Свои конфиги", |s| s.category == "custom"),
 ];
+
+/// Index of the Flowseal tab in FAMILIES.
+const FLOWSEAL_TAB: usize = 1;
+
+#[derive(Default)]
+pub struct State {
+    update: Slot<Result<UpdateReport, String>>,
+    reset: Slot<Result<(), String>>,
+    info: Option<SourceInfo>,
+    last: Option<UpdateReport>,
+}
+
+/// The Flowseal tab header: where the strategies come from, the GitHub
+/// update and the YouTube WS mode of the collection.
+fn flowseal_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+    if let Some(result) = shell.strategies_page.update.take() {
+        match result {
+            Ok(report) => {
+                shell.ok(format!(
+                    "Стратегии Flowseal {} загружены: {} шт.{}",
+                    report.version,
+                    report.strategies,
+                    if report.rejected.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", не подошли: {}", report.rejected.len())
+                    }
+                ));
+                shell.strategies_page.last = Some(report);
+            }
+            Err(e) => shell.err(format!("Не удалось обновить стратегии Flowseal: {e}")),
+        }
+        shell.strategies_page.info = None;
+        shell.reload_strategies();
+    }
+    if let Some(result) = shell.strategies_page.reset.take() {
+        match result {
+            Ok(()) => shell.ok("Возвращены встроенные стратегии Flowseal"),
+            Err(e) => shell.err(format!("Не удалось удалить скачанные стратегии: {e}")),
+        }
+        shell.strategies_page.info = None;
+        shell.strategies_page.last = None;
+        shell.reload_strategies();
+    }
+    let info = shell
+        .strategies_page
+        .info
+        .get_or_insert_with(flowseal2::source_info)
+        .clone();
+
+    let source = match &info.downloaded {
+        Some(meta) => format!(
+            "Скачано с GitHub: {} ({}), {} файлов. Встроенная копия — {}.",
+            meta.version,
+            if meta.source == "main" { "ветка main" } else { "релиз" },
+            meta.files,
+            info.bundled_version
+        ),
+        None => format!("Встроенная копия {} из репозитория {}.", info.bundled_version, flowseal2::REPO),
+    };
+    let mut hint = format!(
+        "Сборник Flowseal для zapret2: {} стратегий. {source}",
+        info.total
+    );
+    if info.broken > 0 {
+        hint.push_str(&format!(" Не запустятся: {}.", info.broken));
+    }
+
+    let busy = shell.strategies_page.update.busy() || shell.strategies_page.reset.busy();
+    let mut buttons = div().flex().gap_2().flex_wrap();
+    if busy {
+        buttons = buttons.child(super::busy("Загрузка с GitHub…"));
+    } else {
+        buttons = buttons
+            .child(
+                theme::primary_button("Обновить с GitHub")
+                    .id("fs2-update")
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell
+                            .strategies_page
+                            .update
+                            .run(&shell.bg, flowseal2::update_from_github(false));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                theme::button("Из ветки main")
+                    .id("fs2-update-main")
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell
+                            .strategies_page
+                            .update
+                            .run(&shell.bg, flowseal2::update_from_github(true));
+                        cx.notify();
+                    })),
+            );
+        if info.downloaded.is_some() {
+            buttons = buttons.child(
+                theme::button("Вернуть встроенные")
+                    .id("fs2-reset")
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell
+                            .strategies_page
+                            .reset
+                            .run_blocking(&shell.bg, flowseal2::reset_download);
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+
+    let current = YoutubeWs::from_setting(&shell.settings.flowseal_youtube_ws);
+    let mut modes = theme::segments();
+    for mode in YoutubeWs::ALL {
+        modes = modes.child(
+            theme::segment(mode.label(), mode == current)
+                .id(gpui_kit::SharedString::from(format!("fs2-ws-{}", mode.setting())))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.update_settings(|s| s.flowseal_youtube_ws = mode.setting().to_owned());
+                    cx.notify();
+                })),
+        );
+    }
+
+    let mut card = theme::card()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(theme::header("Flowseal · zapret-discord-youtube", Some(hint.into()), None))
+        .child(buttons)
+        .child(theme::divider())
+        .child(theme::setting_row(
+            "YouTube WS",
+            "Отдельный профиль для видеосерверов googlevideo.com с уменьшенным окном TCP, как пункт 7 в service.bat. Применяется при следующем включении стратегии Flowseal.",
+            modes,
+        ))
+        .child(theme::faint(
+            "Игровой фильтр Flowseal включается режимом «Игровой» в настройках обхода (порты оттуда же).",
+        ));
+    if let Some(report) = &shell.strategies_page.last {
+        for (file, reason) in report.rejected.iter().take(6) {
+            card = card.child(theme::faint(format!("{file}: {reason}")));
+        }
+    }
+    card
+}
 
 pub fn render(shell: &mut Shell, snap: &Snapshot, cx: &mut Context<Shell>) -> impl IntoElement {
     let running = snap.link.running();
@@ -60,7 +211,11 @@ pub fn render(shell: &mut Shell, snap: &Snapshot, cx: &mut Context<Shell>) -> im
         })
         .collect();
     page = page.child(super::tab_strip(shell, &labels, cx));
-    let (_, belongs) = FAMILIES[super::tab_of(shell).min(FAMILIES.len() - 1)];
+    let tab = super::tab_of(shell).min(FAMILIES.len() - 1);
+    if tab == FLOWSEAL_TAB {
+        page = page.child(flowseal_card(shell, cx));
+    }
+    let (_, belongs) = FAMILIES[tab];
     let members: Vec<LuaStrategy> = shell
         .strategies
         .iter()

@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 pub mod events;
 pub mod flow_recorder;
+pub mod flowseal2;
 pub mod imported_strategies;
 pub mod logger;
 pub mod managed;

@@ -359,6 +359,23 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
         });
     }
 
+    // 2c. Flowseal zapret2 collection: bundled .bat files, replaced or
+    // extended by the copy downloaded from GitHub (engine::flowseal2).
+    for s in crate::engine::flowseal2::catalog() {
+        let description = s.description();
+        list.push(LuaStrategy {
+            id: s.id,
+            name: s.name,
+            filename: format!("{} (winws2)", s.filename),
+            path: PathBuf::from(format!("strategies/imported/flowseal/{}", s.filename)),
+            size_bytes: s.size_bytes,
+            description,
+            engine: "winws2".into(),
+            category: "flowseal2".into(),
+            custom_args: None,
+        });
+    }
+
     // 3. Discover local Lua scripts for zapret2 engine (filtering out internal helper/test modules)
     const INTERNAL_LUA_SCRIPTS: &[&str] = &[
         // zapret-auto.lua is upstream's orchestrator library, not a

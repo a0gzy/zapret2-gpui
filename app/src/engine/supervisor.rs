@@ -2903,6 +2903,45 @@ impl Supervisor {
             return Ok(Self::build_zapret2_ru_ultimate_args(&binaries.bin_dir, &lists_dir));
         }
 
+        // 2a. Flowseal zapret2 collection (bundled or downloaded from
+        // GitHub): parsed from the .bat files at run time, see
+        // engine::flowseal2. List resolution mirrors 2b.
+        if crate::engine::flowseal2::is_flowseal2(strat_id) {
+            let strategy = crate::engine::flowseal2::find(strat_id).ok_or_else(|| {
+                ProcessError::InvalidStrategy(format!("Неизвестная стратегия Flowseal: {}", strat_id))
+            })?;
+            let settings = crate::platform::settings::load_settings();
+            let auto = settings
+                .auto_hostlist_enabled
+                .then(|| auto_hostlist_path(&lists_dir));
+            let game = (settings.split_tunnel_mode
+                == crate::platform::settings::SplitTunnelMode::GameMode)
+                .then(|| {
+                    (
+                        Self::sanitize_port_spec(&settings.game_filter_tcp),
+                        Self::sanitize_port_spec(&settings.game_filter_udp),
+                    )
+                });
+            let l = |file: &str| {
+                if binaries.bin_dir.join("lists").join(file).is_file() {
+                    format!("lists/{}", file)
+                } else {
+                    lists_dir.join(file).to_string_lossy().replace('\\', "/")
+                }
+            };
+            let inputs = crate::engine::flowseal2::BuildInputs {
+                bin_dir: &binaries.bin_dir,
+                list_path: &l,
+                game,
+                youtube_ws: crate::engine::flowseal2::YoutubeWs::from_setting(
+                    &settings.flowseal_youtube_ws,
+                ),
+                auto_hostlist: auto,
+            };
+            return crate::engine::flowseal2::build_args(&strategy, &inputs)
+                .map_err(ProcessError::InvalidStrategy);
+        }
+
         // 2b. Imported community strategies (kinlay0 collection,
         // pinned): bundled argument vectors translated from the
         // collection's .bat files (engine::imported_strategies). The
