@@ -1,6 +1,6 @@
 [package]
 name = "zapret2"
-version = "2.0.1"
+version = "2.0.2"
 description = "zapret2 DPI bypass: native GUI and service"
 authors = ["zapret2-gui"]
 edition = "2021"
