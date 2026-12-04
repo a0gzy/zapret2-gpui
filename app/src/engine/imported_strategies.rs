@@ -18,6 +18,7 @@
 /// One imported strategy: metadata plus its translated
 /// argument template, split into named profiles in the
 /// .bat's own order.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ImportedStrategy {
     pub id: &'static str,

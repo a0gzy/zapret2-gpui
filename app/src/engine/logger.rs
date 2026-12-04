@@ -247,11 +247,7 @@ impl FileLogger {
     pub fn open_dir_in_explorer(dir: &Path) -> Result<PathBuf, String> {
         #[cfg(target_os = "windows")]
         {
-            let spawn = std::process::Command::new(crate::platform::system32("explorer.exe"))
-                .arg(dir)
-                .spawn()
-                .or_else(|_| std::process::Command::new("explorer.exe").arg(dir).spawn());
-            spawn.map_err(|e| format!("Failed to open Explorer: {}", e))?;
+            crate::platform::open_in_shell(dir)?;
             Ok(dir.to_path_buf())
         }
         #[cfg(not(target_os = "windows"))]

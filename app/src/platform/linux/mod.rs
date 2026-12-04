@@ -46,3 +46,13 @@ pub fn system32(binary: &str) -> std::path::PathBuf {
     }
     usr
 }
+
+/// Opens a file or a folder in the desktop's default program.
+#[allow(dead_code)]
+pub fn open_in_shell(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))
+}

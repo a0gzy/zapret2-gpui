@@ -200,6 +200,10 @@ pub struct AppSettings {
     /// restores the pre-feature argument lists byte for byte.
     #[serde(default = "default_true")]
     pub auto_hostlist_enabled: bool,
+    /// How the `--ipset=…ipset-all.txt` profiles of a strategy see
+    /// addresses: the loaded list, no address at all, or any address.
+    #[serde(default)]
+    pub ipset_mode: crate::engine::supervisor::IpsetMode,
     /// Engine debug logging: when true, winws is launched with `--debug=1`
     /// instead of the default quiet `--debug=0`, so every desynced packet is
     /// written to the log. Diagnostics only — the flood can saturate the
@@ -281,7 +285,7 @@ impl Default for AppSettings {
             game_filter_udp: "1024-65535".into(),
             dns_provider: "system".into(),
             dns_scope: DnsScope::Full,
-            last_strategy_id: Some("flowseal-alt".into()),
+            last_strategy_id: Some("fs2-alt14".into()),
             auto_start_bypass: true,
             notifications_enabled: true,
             auto_update_enabled: true,
@@ -310,6 +314,7 @@ impl Default for AppSettings {
             watchdog_enabled: true,
             watchdog_interval_minutes: 15,
             auto_hostlist_enabled: true,
+            ipset_mode: Default::default(),
             engine_debug: false,
             monkey_driver: false,
             quic_to_tcp: false,

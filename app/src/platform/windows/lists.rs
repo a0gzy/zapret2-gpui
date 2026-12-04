@@ -251,12 +251,7 @@ pub fn flush_dns_cache() -> Result<String, String> {
 /// Opens the lists directory in Windows Explorer.
 pub fn open_lists_folder() -> Result<(), String> {
     let dir = get_lists_dir()?;
-    Command::new(crate::platform::system32("explorer.exe"))
-        .arg(&dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Не удалось открыть проводник: {}", e))?;
-    Ok(())
+    crate::platform::open_in_shell(std::path::Path::new(&dir))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

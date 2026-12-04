@@ -76,6 +76,25 @@ pub(crate) fn auto_hostlist_path(lists_dir: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// How the IP-list profiles (`--ipset=…ipset-all.txt`) of a strategy
+/// work. The same three states as "IPSet Filter" in Flowseal's
+/// service.bat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpsetMode {
+    /// The list as shipped or updated.
+    #[default]
+    Loaded,
+    /// A list with one unused address: the IP profiles match nothing.
+    None,
+    /// An empty list: the IP profiles match every address.
+    Any,
+}
+
+/// The one-address list put in place of `ipset-all.txt` in "none" mode
+/// (TEST-NET-3, the same placeholder Flowseal uses).
+const IPSET_NONE_FILE: &str = "ipset-none.txt";
+
 /// Flag file in the config folder: while it holds a future unix time,
 /// engine starts get an empty IP list in place of `ipset-all.txt`.
 const IPSET_ANY_FLAG: &str = "ipset-any-until";
@@ -118,8 +137,8 @@ fn ipset_any_active() -> bool {
     text.trim().parse::<u64>().is_ok_and(|until| until > now)
 }
 
-/// Points every `--ipset=…ipset-all.txt` at an empty list. An empty
-/// ipset matches any address. Returns true when something was replaced.
+/// Points every `--ipset=…ipset-all.txt` at another list (an empty one
+/// matches any address). Returns true when something was replaced.
 fn apply_ipset_any(args: &mut [String], empty_list: &str) -> bool {
     let mut changed = false;
     for arg in args.iter_mut() {
@@ -1034,6 +1053,10 @@ impl Supervisor {
                 );
             }
             from_last
+                // The default of the Windows build (Flowseal ALT14 on
+                // zapret2), then the one of the builds that still list
+                // the older presets.
+                .or_else(|| strategies.iter().find(|s| s.id == "fs2-alt14").cloned())
                 .or_else(|| strategies.iter().find(|s| s.id == "flowseal-alt").cloned())
                 .or_else(|| strategies.first().cloned())
         };
@@ -2828,24 +2851,170 @@ impl Supervisor {
             }
         }
 
+        if Self::defer_auto_hostlist(&mut final_args) {
+            self.log("info", "Engine args: auto-hostlist moved behind the other profiles (in front it would take every host and hide the IP-list profiles)");
+        }
+
         if Self::fix_leading_new(&mut final_args) {
             self.log("info", "Engine args: first profile opened without --new (an empty profile 1 would catch all traffic)");
         }
 
-        if ipset_any_active() {
-            let empty = lists_dir.join(IPSET_ANY_FILE);
-            match std::fs::write(&empty, "") {
+        // IP-list mode: the user's setting, or "any" while a DPI test
+        // asks for it (see request_ipset_any).
+        let testing = ipset_any_active();
+        let mode = if testing {
+            IpsetMode::Any
+        } else {
+            crate::platform::settings::load_settings().ipset_mode
+        };
+        let replacement = match mode {
+            IpsetMode::Loaded => None,
+            IpsetMode::Any => Some((IPSET_ANY_FILE, "", "any address")),
+            IpsetMode::None => Some((IPSET_NONE_FILE, "203.0.113.113/32\n", "no address")),
+        };
+        if let Some((file, content, what)) = replacement {
+            let path = lists_dir.join(file);
+            match std::fs::write(&path, content) {
                 Ok(()) => {
-                    let empty = empty.to_string_lossy().replace('\\', "/");
-                    if apply_ipset_any(&mut final_args, &empty) {
-                        self.log("info", "Config test: IP list switched to 'any' for this start (empty ipset in place of ipset-all.txt)");
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    if apply_ipset_any(&mut final_args, &path) {
+                        self.log(
+                            "info",
+                            &format!(
+                                "IP list mode: {what}{} ({file} in place of ipset-all.txt)",
+                                if testing { ", for the DPI test" } else { "" }
+                            ),
+                        );
                     }
                 }
-                Err(e) => self.log("warn", &format!("Config test: could not write the empty IP list, keeping ipset-all.txt: {e}")),
+                Err(e) => self.log("warn", &format!("IP list mode: could not write {file}, keeping ipset-all.txt: {e}")),
             }
         }
 
         Ok(final_args)
+    }
+
+    /// Option prefixes that belong to a desync profile (as opposed to the
+    /// global ones: `--wf-*`, `--lua-init`, `--blob`, `--debug`, ...).
+    const PROFILE_LEVEL: [&'static str; 14] = [
+        "--filter-",
+        "--hostlist",
+        "--ipset",
+        "--lua-desync",
+        "--payload",
+        "--in-range",
+        "--out-range",
+        "--name",
+        "--template",
+        "--import",
+        "--dpi-desync",
+        "--skip",
+        "--dup",
+        "--orig",
+    ];
+
+    fn is_profile_level(arg: &str) -> bool {
+        Self::PROFILE_LEVEL.iter().any(|p| arg.starts_with(p))
+    }
+
+    fn is_new(arg: &str) -> bool {
+        arg == "--new" || arg.starts_with("--new=")
+    }
+
+    /// Moves the auto-hostlist behind every other profile.
+    ///
+    /// In the engine a profile with `--hostlist-auto` wins for EVERY host
+    /// name on its ports, listed or not ("autohostlist profile ... always
+    /// win if we have a hostname", desync.c): it has to watch the hosts
+    /// it does not know yet. A host that is not in its lists gets no
+    /// desync there, and no later profile is asked. The builders put the
+    /// auto list into the list-general TCP profile, which stands before
+    /// the `--ipset` profiles: those never saw a connection with a host
+    /// name, so everything meant to be caught by address went out
+    /// untouched (the DPI test scored like no bypass).
+    ///
+    /// The auto list is taken out of its profile and a copy of that
+    /// profile without the regular host lists is appended at the end:
+    /// listed hosts and addresses keep their profiles, the rest is still
+    /// watched and learned. A profile that has only the auto list is
+    /// moved as a whole. Returns whether anything changed.
+    pub(crate) fn defer_auto_hostlist(args: &mut Vec<String>) -> bool {
+        let is_auto = |a: &str| a.starts_with("--hostlist-auto");
+        let is_plain_list = |a: &str| a.starts_with("--hostlist=") || a.starts_with("--hostlist-domains=");
+        let mut appended: Vec<String> = Vec::new();
+        let mut from = 0;
+        loop {
+            let Some(auto_at) = (from..args.len()).find(|&i| args[i].starts_with("--hostlist-auto=")) else {
+                break;
+            };
+            // Bounds of the profile: [start, end). Without a `--new` in
+            // front it is the first one and starts at its first option.
+            let new_at = args[..auto_at].iter().rposition(|a| Self::is_new(a));
+            let start = match new_at {
+                Some(i) => i,
+                None => args[..auto_at]
+                    .iter()
+                    .position(|a| Self::is_profile_level(a))
+                    .unwrap_or(auto_at),
+            };
+            let end = (auto_at..args.len())
+                .find(|&i| Self::is_new(&args[i]))
+                .unwrap_or(args.len());
+            let body = &args[start..end];
+            if end == args.len() || body.iter().any(|a| a.starts_with("--template")) {
+                // Already the last profile, or a template: leave it.
+                from = end;
+                continue;
+            }
+            let name = body
+                .iter()
+                .find_map(|a| a.strip_prefix("--new=").or_else(|| a.strip_prefix("--name=")))
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned);
+            let keeps_lists = body.iter().any(|a| is_plain_list(a));
+            appended.push(match &name {
+                Some(n) if keeps_lists => format!("--new={n}_auto"),
+                Some(n) => format!("--new={n}"),
+                None => "--new".to_owned(),
+            });
+            appended.extend(
+                body.iter()
+                    .filter(|a| Self::is_profile_level(a) && !a.starts_with("--name=") && !is_plain_list(a))
+                    .cloned(),
+            );
+            if keeps_lists {
+                // The profile stays for its listed hosts, without the auto list.
+                let mut i = start;
+                let mut stop = end;
+                while i < stop {
+                    if is_auto(&args[i]) {
+                        args.remove(i);
+                        stop -= 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                from = stop;
+            } else {
+                // Only the auto list filtered by host: the whole profile goes.
+                let mut i = start;
+                let mut stop = end;
+                while i < stop {
+                    if Self::is_new(&args[i]) || Self::is_profile_level(&args[i]) {
+                        args.remove(i);
+                        stop -= 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                from = stop;
+            }
+        }
+        if appended.is_empty() {
+            return false;
+        }
+        args.extend(appended);
+        true
     }
 
     /// The engine starts with profile 1 already open. When an argument
@@ -2857,29 +3026,10 @@ impl Supervisor {
     /// `--new[=name]` becomes `--name=name` (or is dropped). Returns
     /// whether the list changed.
     pub(crate) fn fix_leading_new(args: &mut Vec<String>) -> bool {
-        const PROFILE_LEVEL: [&str; 14] = [
-            "--filter-",
-            "--hostlist",
-            "--ipset",
-            "--lua-desync",
-            "--payload",
-            "--in-range",
-            "--out-range",
-            "--name",
-            "--template",
-            "--import",
-            "--dpi-desync",
-            "--skip",
-            "--dup",
-            "--orig",
-        ];
-        let Some(first) = args.iter().position(|a| a == "--new" || a.starts_with("--new=")) else {
+        let Some(first) = args.iter().position(|a| Self::is_new(a)) else {
             return false;
         };
-        if args[..first]
-            .iter()
-            .any(|a| PROFILE_LEVEL.iter().any(|p| a.starts_with(p)))
-        {
+        if args[..first].iter().any(|a| Self::is_profile_level(a)) {
             return false;
         }
         match args[first].strip_prefix("--new=").map(str::to_owned) {
@@ -3509,6 +3659,94 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn auto_hostlist_goes_behind_the_ipset_profiles() {
+        let mut args = strs(&[
+            "--wf-tcp-out=80,443",
+            "--lua-init=@zapret-lib.lua",
+            "--name=domain_quic",
+            "--filter-udp=443",
+            "--hostlist=lists/list-general.txt",
+            "--lua-desync=fake:blob=q",
+            "--new=domain_tls",
+            "--filter-tcp=80,443",
+            "--hostlist=lists/list-general.txt",
+            "--hostlist-auto=C:/l/list-auto.txt",
+            "--hostlist-exclude=lists/list-exclude.txt",
+            "--payload=tls_client_hello",
+            "--lua-desync=multidisorder:pos=1,midsld",
+            "--new=ip_tls",
+            "--filter-tcp=80,443,8443",
+            "--ipset=lists/ipset-all.txt",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ]);
+        assert!(Supervisor::defer_auto_hostlist(&mut args));
+        let auto = args.iter().position(|a| a.starts_with("--hostlist-auto=")).unwrap();
+        let ip = args.iter().position(|a| a == "--new=ip_tls").unwrap();
+        assert!(auto > ip, "auto list must stand after the ipset profile");
+        assert_eq!(args.iter().filter(|a| a.starts_with("--hostlist-auto")).count(), 1);
+        // The listed-hosts profile is intact but for the auto list.
+        let tls = args.iter().position(|a| a == "--new=domain_tls").unwrap();
+        assert_eq!(args[tls + 2], "--hostlist=lists/list-general.txt");
+        assert_eq!(args[tls + 3], "--hostlist-exclude=lists/list-exclude.txt");
+        // The copy at the end: same ports and chain, no regular list.
+        let tail = args.iter().position(|a| a == "--new=domain_tls_auto").unwrap();
+        assert_eq!(
+            &args[tail..],
+            &strs(&[
+                "--new=domain_tls_auto",
+                "--filter-tcp=80,443",
+                "--hostlist-auto=C:/l/list-auto.txt",
+                "--hostlist-exclude=lists/list-exclude.txt",
+                "--payload=tls_client_hello",
+                "--lua-desync=multidisorder:pos=1,midsld",
+            ])[..]
+        );
+        // A second pass has nothing to do: the auto profile is last.
+        let again = args.clone();
+        assert!(!Supervisor::defer_auto_hostlist(&mut args));
+        assert_eq!(args, again);
+    }
+
+    #[test]
+    fn auto_only_profile_moves_as_a_whole() {
+        // First profile, no --new in front, filtered by the auto list only.
+        let mut args = strs(&[
+            "--wf-tcp-out=443",
+            "--filter-tcp=443",
+            "--hostlist-auto=a.txt",
+            "--lua-desync=fake",
+            "--new",
+            "--filter-tcp=443",
+            "--ipset=lists/ipset-all.txt",
+            "--lua-desync=multisplit",
+        ]);
+        assert!(Supervisor::defer_auto_hostlist(&mut args));
+        assert!(Supervisor::fix_leading_new(&mut args));
+        assert_eq!(
+            args,
+            strs(&[
+                "--wf-tcp-out=443",
+                "--filter-tcp=443",
+                "--ipset=lists/ipset-all.txt",
+                "--lua-desync=multisplit",
+                "--new",
+                "--filter-tcp=443",
+                "--hostlist-auto=a.txt",
+                "--lua-desync=fake",
+            ])
+        );
+        // No auto list, or the auto profile already last: untouched.
+        let mut plain = strs(&["--filter-tcp=443", "--hostlist=a.txt", "--new", "--filter-tcp=443", "--hostlist-auto=b.txt"]);
+        let before = plain.clone();
+        assert!(!Supervisor::defer_auto_hostlist(&mut plain));
+        assert_eq!(plain, before);
     }
 
     #[test]

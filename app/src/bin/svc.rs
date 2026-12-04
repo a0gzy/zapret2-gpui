@@ -178,12 +178,19 @@ async fn main() {
         engine::doh_resolver::global().set_logger(move |level, message| log.log(level, message));
     }
     tokio::task::spawn_blocking(|| {
-        engine::doh_resolver::cleanup_stale_rules();
+        // Switched off: only sweep what a crashed run left. Switched on:
+        // go straight to the start, which replaces old rules itself (and
+        // sweeps them when it fails); a separate sweep first would cost a
+        // PowerShell start, seconds the user sees as "not running".
+        if !engine::doh_resolver::DohConfig::load().enabled {
+            engine::doh_resolver::cleanup_stale_rules();
+            return;
+        }
         // At boot the svc starts before the network: the DoH server's
         // name cannot be resolved yet and the first start fails. Retry
-        // for a few minutes while the switch stays on and nobody has
-        // started it meanwhile.
-        const ATTEMPTS: u32 = 18;
+        // for a few minutes (quickly at first) while the switch stays on
+        // and nobody has started it meanwhile.
+        const ATTEMPTS: u32 = 20;
         for attempt in 1..=ATTEMPTS {
             if !engine::doh_resolver::DohConfig::load().enabled
                 || engine::doh_resolver::global().status().running
@@ -195,7 +202,12 @@ async fn main() {
                 Err(e) => {
                     eprintln!("svc: DoH auto-start attempt {attempt}/{ATTEMPTS} failed: {e}");
                     if attempt < ATTEMPTS {
-                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let pause = match attempt {
+                            1 => 2,
+                            2 => 4,
+                            _ => 10,
+                        };
+                        std::thread::sleep(std::time::Duration::from_secs(pause));
                     }
                 }
             }

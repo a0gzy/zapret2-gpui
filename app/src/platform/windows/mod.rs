@@ -35,3 +35,20 @@ pub fn system32(binary: &str) -> std::path::PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     std::path::PathBuf::from(root).join("System32").join(binary)
 }
+
+/// Opens a file or a folder the way a double click in Explorer does: a
+/// folder in a window, a file in the program registered for its type.
+/// Explorer lives in `%SystemRoot%`, not in System32, and it starts the
+/// program with the user's normal rights even when we are elevated.
+#[allow(dead_code)]
+pub fn open_in_shell(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))
+}

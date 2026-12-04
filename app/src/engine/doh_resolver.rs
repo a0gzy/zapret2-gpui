@@ -1184,6 +1184,9 @@ impl DohService {
             Err(e) => {
                 *self.last_error.lock() = Some(e.clone());
                 self.log("error", &format!("DoH: start failed: {e}"));
+                // Nothing listens now: rules of an earlier run must not
+                // keep sending the chosen domains to a dead port.
+                let _ = crate::platform::dns::clear_doh_set_rules();
             }
         }
         result.map(|()| self.status())
@@ -1199,9 +1202,22 @@ impl DohService {
         if sets.is_empty() {
             return Err("Нет включённых наборов с доменами".into());
         }
-        // Stale rules first: otherwise the lookups of the DoH hosts below
-        // could be sent to a dead loopback listener.
-        crate::platform::dns::clear_doh_set_rules()?;
+        // Rules left by a crashed run point at a dead listener. That only
+        // hurts the lookups below when a DoH host itself falls under a set
+        // domain; otherwise the rule script further down replaces the old
+        // rules anyway, and one PowerShell start (seconds) is saved.
+        let all_routes: Vec<(String, usize)> = sets
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.domains.iter().map(move |d| (d.clone(), i)))
+            .collect();
+        let server_under_rule = sets
+            .iter()
+            .flat_map(|s| s.servers())
+            .any(|url| pick_route(&url_host_port(&url).0, &all_routes).is_some());
+        if server_under_rule {
+            crate::platform::dns::clear_doh_set_rules()?;
+        }
 
         let mut upstreams = Vec::new();
         let mut routes = Vec::new();
@@ -1210,8 +1226,21 @@ impl DohService {
             // fails only when none is left.
             let mut servers = Vec::new();
             let mut first_error = None;
-            for url in set.servers() {
-                match pin_address(set, &url).and_then(|pinned| build_client(&url, pinned)) {
+            // All hosts are looked up at once: a slow or dead name must
+            // not hold the others back.
+            let urls = set.servers();
+            let prepared: Vec<Result<reqwest::Client, String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = urls
+                    .iter()
+                    .map(|url| scope.spawn(move || pin_address(set, url).and_then(|pinned| build_client(url, pinned))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("lookup thread failed".to_owned())))
+                    .collect()
+            });
+            for (url, outcome) in urls.into_iter().zip(prepared) {
+                match outcome {
                     Ok(client) => servers.push(Server { url, client }),
                     Err(e) => {
                         self.log("warn", &format!("DoH: {url} skipped: {e}"));

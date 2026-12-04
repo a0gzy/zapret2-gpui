@@ -263,66 +263,10 @@ pub fn resolve_binaries_with_mode(monkey_mode: bool) -> Result<ZapretBinaries, P
 pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
     let mut list = Vec::new();
 
-    // 1. Flowseal battle-tested presets (primary for Russian ISP / TSPU)
-    list.push(LuaStrategy {
-        id: "flowseal-alt".into(),
-        name: "Flowseal ALT (Fakedsplit) — Рекомендован для РФ".into(),
-        filename: "general (ALT).bat (winws)".into(),
-        path: PathBuf::from("presets/flowseal-alt"),
-        size_bytes: 3877,
-        description: "Основной рабочий режим для всех провайдеров РФ (Ростелеком, МТС, Дом.ру, Билайн, ТСПУ)".into(),
-        engine: "winws".into(),
-        category: "flowseal".into(),
-        custom_args: None,
-    });
-
-    list.push(LuaStrategy {
-        id: "flowseal-alt11".into(),
-        name: "Flowseal ALT11 (Усиленный 4K)".into(),
-        filename: "general (ALT11).bat (winws)".into(),
-        path: PathBuf::from("presets/flowseal-alt11"),
-        size_bytes: 4297,
-        description: "YouTube 4K 60FPS (seqovl=681, repeats=11) + Discord Голос".into(),
-        engine: "winws".into(),
-        category: "flowseal".into(),
-        custom_args: None,
-    });
-
-    list.push(LuaStrategy {
-        id: "flowseal-general".into(),
-        name: "Flowseal General (Multisplit)".into(),
-        filename: "general.bat (winws)".into(),
-        path: PathBuf::from("presets/flowseal-general"),
-        size_bytes: 3351,
-        description: "YouTube + Discord + Сайты (мягкий режим без поддельных пакетов)".into(),
-        engine: "winws".into(),
-        category: "flowseal".into(),
-        custom_args: None,
-    });
-
-    list.push(LuaStrategy {
-        id: "flowseal-fake-tls-auto".into(),
-        name: "Flowseal FAKE TLS AUTO (Игровой)".into(),
-        filename: "general (FAKE TLS AUTO).bat (winws)".into(),
-        path: PathBuf::from("presets/flowseal-fake-tls-auto"),
-        size_bytes: 4017,
-        description: "Discord Голос + Минимальный пинг в онлайн-играх".into(),
-        engine: "winws".into(),
-        category: "flowseal".into(),
-        custom_args: None,
-    });
-
-    list.push(LuaStrategy {
-        id: "flowseal-simple-fake".into(),
-        name: "Flowseal Simple Fake".into(),
-        filename: "general (SIMPLE FAKE).bat (winws)".into(),
-        path: PathBuf::from("presets/flowseal-simple-fake"),
-        size_bytes: 3497,
-        description: "Простой режим для мобильных раздач и Wi-Fi роутеров".into(),
-        engine: "winws".into(),
-        category: "flowseal".into(),
-        custom_args: None,
-    });
+    // The zapret1 (winws) presets and the kinlay0 collection are no longer
+    // offered: the list is the Flowseal zapret2 collection, the flagship
+    // and the YouTube 4K preset. Their builders stay in the supervisor,
+    // so a saved profile that names one of them still starts.
 
     // 2. zapret2 (winws2) Ultimate configuration for Russia
     list.push(LuaStrategy {
@@ -336,28 +280,6 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
         category: "zapret2".into(),
         custom_args: None,
     });
-
-    // 2b. Imported community strategies (kinlay0 collection, pinned
-    // commit): argument-vector strategies for winws2, registered from
-    // the shared registry in engine::imported_strategies; the
-    // supervisor builds their arguments from the vendored .bat
-    // templates (see resolve_strategy_args, branch 2b).
-    for meta in crate::engine::imported_strategies::all() {
-        list.push(LuaStrategy {
-            id: meta.id.into(),
-            name: meta.name.into(),
-            filename: format!("{} (winws2)", meta.filename),
-            path: PathBuf::from(format!(
-                "strategies/imported/kinlay0/{}",
-                meta.filename
-            )),
-            size_bytes: meta.size_bytes,
-            description: meta.description.into(),
-            engine: "winws2".into(),
-            category: "zapret2".into(),
-            custom_args: None,
-        });
-    }
 
     // 2c. Flowseal zapret2 collection: bundled .bat files, replaced or
     // extended by the copy downloaded from GitHub (engine::flowseal2).
@@ -424,6 +346,14 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
 
                             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename_str);
                             let id = stem.replace("zapret-", "");
+                            // Shipped presets that are no longer offered; a
+                            // script the user adds is still listed.
+                            const RETIRED: &[&str] = &[
+                                "antidpi", "discord-light", "sites-light", "tspu-max", "extsplit", "firstbyte", "syndata", "ipfrag",
+                            ];
+                            if RETIRED.contains(&id.as_str()) {
+                                continue;
+                            }
                             if list.iter().any(|s| s.id == id || s.filename == filename_str) {
                                 continue;
                             }

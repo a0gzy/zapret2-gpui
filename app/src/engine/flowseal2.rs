@@ -795,6 +795,112 @@ pub fn catalog() -> Vec<Fs2Strategy> {
     by_name.into_values().collect()
 }
 
+/// The chain a strategy applies to the TLS of listed sites, under the
+/// strategy's name: what a site group can take over.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedChain {
+    /// Strategy names that use this chain, e.g. "Flowseal ALT14".
+    pub names: Vec<String>,
+    /// `--lua-desync` instances, in order.
+    pub chain: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl NamedChain {
+    /// "Flowseal ALT14", or the first two names and how many more.
+    pub fn label(&self) -> String {
+        match self.names.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [a, b] => format!("{a}, {}", b.trim_start_matches("Flowseal ")),
+            [a, b, rest @ ..] => format!("{a}, {} +{}", b.trim_start_matches("Flowseal "), rest.len()),
+        }
+    }
+}
+
+/// The TLS chain of the list-general profile ("Domain TLS").
+#[allow(dead_code)]
+fn tls_chain_of(parsed: &ParsedBat) -> Option<Vec<String>> {
+    let profile = parsed.profiles.iter().find(|p| {
+        !p.game
+            && p.args.iter().any(|a| matches!(a, Arg::Ports { prefix, spec } if prefix == "--filter-tcp=" && spec.split(',').any(|port| port == "443")))
+            && p.args.iter().any(|a| matches!(a, Arg::List { prefix, file } if prefix == "--hostlist=" && file == "list-general.txt"))
+    })?;
+    // Only what runs on a TLS ClientHello: a later `--payload=` section
+    // for other packets is not part of this chain.
+    let mut tls = true;
+    let mut chain = Vec::new();
+    for arg in &profile.args {
+        let Arg::Plain(text) = arg else { continue };
+        if let Some(payload) = text.strip_prefix("--payload=") {
+            tls = payload.split(',').any(|p| p == "tls_client_hello" || p == "all");
+        } else if let Some(instance) = text.strip_prefix("--lua-desync=") {
+            if tls {
+                chain.push(instance.to_owned());
+            }
+        }
+    }
+    (!chain.is_empty()).then_some(chain)
+}
+
+/// TLS chains of all strategies, one entry per distinct chain.
+#[allow(dead_code)]
+pub fn tls_chains() -> Vec<NamedChain> {
+    let mut out: Vec<NamedChain> = Vec::new();
+    for strategy in catalog() {
+        let Ok(parsed) = &strategy.parsed else { continue };
+        let Some(chain) = tls_chain_of(parsed) else { continue };
+        match out.iter_mut().find(|n| n.chain == chain) {
+            Some(known) => known.names.push(strategy.name.clone()),
+            None => out.push(NamedChain { names: vec![strategy.name.clone()], chain }),
+        }
+    }
+    out
+}
+
+/// `--blob=` definitions for the payloads the chains name, except the
+/// engine's built-in ones and those in `defined`. A name no strategy
+/// describes, or whose file is missing, is left out: the engine then
+/// refuses the config, which is reported at the start.
+#[allow(dead_code)]
+pub fn blob_args(chains: &[&Vec<String>], bin_dir: &Path, defined: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for instance in chains.iter().flat_map(|c| c.iter()) {
+        for name in referenced_blobs(instance) {
+            if !builtin_blob(&name) && !defined.contains(&name.as_str()) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let strategies = catalog();
+    let table = blob_table(true);
+    let mut args = Vec::new();
+    for name in names {
+        let inline = strategies
+            .iter()
+            .filter_map(|s| s.parsed.as_ref().ok())
+            .flat_map(|p| p.inline_blobs.iter())
+            .find(|b| b.strip_prefix("--blob=").and_then(|rest| rest.split_once(':')).is_some_and(|(n, _)| n == name));
+        let lua = strategies
+            .iter()
+            .filter_map(|s| s.parsed.as_ref().ok())
+            .flat_map(|p| p.lua_inline.iter())
+            .find(|code| inline_lua_blob(code).as_deref() == Some(name.as_str()));
+        if let Some(definition) = inline {
+            args.push(definition.clone());
+        } else if let Some(code) = lua {
+            args.push(format!("--lua-init={code}"));
+        } else if let Some(path) = table.get(&name).and_then(|file| support_file(bin_dir, file)) {
+            args.push(format!("--blob={name}:@{path}"));
+        }
+    }
+    args
+}
+
 pub fn find(id: &str) -> Option<Fs2Strategy> {
     if !is_flowseal2(id) {
         return None;
@@ -1397,7 +1503,10 @@ mod tests {
         for (file, _) in BUNDLED {
             for ws in YoutubeWs::ALL {
                 for game in [false, true] {
-                    let args = build(file, game, ws);
+                    let mut args = build(file, game, ws);
+                    // As the supervisor starts it: the auto list behind the
+                    // other profiles.
+                    assert!(crate::engine::supervisor::Supervisor::defer_auto_hostlist(&mut args), "{file}: no auto list to move");
                     let run = || {
                         std::process::Command::new(&exe)
                             .arg("--dry-run")
