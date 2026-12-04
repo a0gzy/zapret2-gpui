@@ -2,12 +2,12 @@
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, Entity, FontWeight, Window};
+use gpui_kit::{div, px, Context, Entity, FontWeight, SharedString, Window};
 
 use super::{field, new_input, set_text, text_of, toggle};
 use crate::platform::process::LuaStrategy;
 use crate::shell::Shell;
-use crate::site_groups::{SiteGroup, SiteGroups};
+use crate::site_groups::{SiteGroup, SiteGroups, PRESETS};
 use crate::strategy_grid::History;
 use crate::strategy_mix::{self, Chain, Slot};
 use crate::theme::{self, color};
@@ -212,6 +212,7 @@ fn intro_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 .child(build("Сохранить конфиг", "groups-save", false, false, cx))
                 .child(build("Собрать и включить", "groups-start", true, true, cx)),
         )
+        .child(presets_row(shell, cx))
         .child(theme::faint(
             "Конфиг собирается из лучших цепочек, найденных генератором на экране «Подбор» (пока он не запускался — из цепочек флагмана), и ваших групп. Группы с отметкой «Подбирать» генератор проверяет сам и запоминает для них лучшую цепочку.",
         ))
@@ -430,4 +431,46 @@ fn group_card(
                     })),
             ),
         )
+}
+
+/// Ready-made groups: one click creates the group (or fills it up).
+fn presets_row(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+    let mut chips = div().flex().flex_wrap().gap_2();
+    for (index, preset) in PRESETS.iter().enumerate() {
+        chips = chips.child(
+            theme::chip(preset.name, shell.groups.set.has_preset(index))
+                .id(SharedString::from(format!("groups-preset-{index}")))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    match shell.groups.set.add_preset(index) {
+                        Ok((id, report)) => {
+                            shell.groups.selected = Some(id);
+                            commit(shell);
+                            let name = PRESETS[index].name;
+                            let mut text = if report.added > 0 {
+                                format!("Группа «{name}»: добавлено {}", report.added)
+                            } else {
+                                format!("Группа «{name}» уже полная")
+                            };
+                            if !report.moved_from.is_empty() {
+                                text.push_str(&format!(", перенесено из: {}", report.moved_from.join(", ")));
+                            }
+                            shell.ok(text);
+                        }
+                        Err(error) => shell.err(error),
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    let hints: Vec<String> = PRESETS.iter().map(|p| format!("{} — {}", p.name, p.hint)).collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(theme::muted("Готовые группы"))
+        .child(chips)
+        .child(theme::faint(format!(
+            "Наборы по спискам ByeByeDPI и Flowseal. Нажатие создаёт группу или дополняет её, дальше выберите ей цепочку. {}.",
+            hints.join("; ")
+        )))
 }

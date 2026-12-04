@@ -45,6 +45,72 @@ pub struct SiteGroup {
     pub last_ms: Option<u64>,
 }
 
+/// A ready-made group the user adds with one click.
+pub struct Preset {
+    pub name: &'static str,
+    pub hint: &'static str,
+    pub items: &'static [&'static str],
+}
+
+/// Ready-made groups. The domain sets follow ByeByeDPI's site-check
+/// lists (proxytest_*.sites), cut down to the parent domains: a group
+/// matches subdomains by itself. YouTube adds Flowseal's list-google.txt;
+/// the video servers are the googlevideo.com profile of Flowseal's
+/// YouTube WS mode. Cloudflare carries its published IPv4 ranges
+/// (cloudflare.com/ips-v4), the addresses the TCP 16-20 KB cut hits.
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        name: "YouTube",
+        hint: "сайт, превью, плеер",
+        items: &[
+            "youtube.com", "youtu.be", "ytimg.com", "ggpht.com", "youtube-nocookie.com", "youtubekids.com",
+            "youtubei.googleapis.com", "youtube.googleapis.com", "youtubeembeddedplayer.googleapis.com",
+            "jnn-pa.googleapis.com", "yt3.googleusercontent.com", "wide-youtube.l.google.com",
+            "youtube-ui.l.google.com", "yt-video-upload.l.google.com", "ytimg.l.google.com",
+        ],
+    },
+    Preset { name: "YouTube видео", hint: "видеосерверы googlevideo.com", items: &["googlevideo.com"] },
+    Preset {
+        name: "Discord",
+        hint: "сайт и приложение (голос идёт по UDP отдельно)",
+        items: &[
+            "discord.com", "discord.gg", "discord.co", "discord.app", "discord.dev", "discord.new", "discord.gift",
+            "discord.gifts", "discord.media", "discord.store", "discord.design", "dis.gd", "discordapp.com",
+            "discordapp.net", "discordcdn.com", "discordsez.com", "discordsays.com", "discordmerch.com",
+            "discordpartygames.com", "discordactivities.com", "discord-attachments-uploads-prd.storage.googleapis.com",
+        ],
+    },
+    Preset {
+        name: "Cloudflare",
+        hint: "сайты за Cloudflare: домены и подсети",
+        items: &[
+            "cloudflare.com", "cloudflare.net", "cloudflarecn.net", "cloudflare-ech.com",
+            "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+            "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+            "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+        ],
+    },
+    Preset {
+        name: "Соцсети",
+        hint: "Instagram, Facebook, X, LinkedIn и др.",
+        items: &[
+            "instagram.com", "cdninstagram.com", "facebook.com", "fb.com", "fb.me", "fbcdn.net", "messenger.com",
+            "meta.com", "x.com", "twitter.com", "twimg.com", "linkedin.com", "snapchat.com", "snap.com",
+            "proton.me", "medium.com", "soundcloud.com",
+        ],
+    },
+    Preset {
+        name: "Telegram",
+        hint: "сайт и веб-версия",
+        items: &["telegram.org", "telegram.me", "t.me", "telegram.dog", "telegra.ph", "telesco.pe"],
+    },
+    Preset {
+        name: "Торренты и прочее",
+        hint: "трекеры, speedtest",
+        items: &["rutracker.org", "rutor.org", "nnmclub.to", "nyaa.si", "speedtest.net", "ookla.com"],
+    },
+];
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -245,6 +311,25 @@ impl SiteGroups {
         self.groups.retain(|g| g.id != id);
     }
 
+    /// Adds a ready-made group from [`PRESETS`]; returns its id. A group
+    /// of that name that is already there is filled up instead.
+    pub fn add_preset(&mut self, index: usize) -> Result<(String, AddReport), String> {
+        let preset = PRESETS.get(index).ok_or_else(|| "Нет такой готовой группы".to_owned())?;
+        let id = match self.groups.iter().find(|g| g.name.eq_ignore_ascii_case(preset.name)) {
+            Some(group) => group.id.clone(),
+            None => self.add(preset.name)?,
+        };
+        let report = self.add_items(&id, &preset.items.join(" "))?;
+        Ok((id, report))
+    }
+
+    /// True when a group with the preset's name exists.
+    pub fn has_preset(&self, index: usize) -> bool {
+        PRESETS
+            .get(index)
+            .is_some_and(|p| self.groups.iter().any(|g| g.name.eq_ignore_ascii_case(p.name)))
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut SiteGroup> {
         self.groups.iter_mut().find(|g| g.id == id)
     }
@@ -327,6 +412,28 @@ fn valid_instance(instance: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_parse_and_add() {
+        let mut set = SiteGroups::default();
+        for (index, preset) in PRESETS.iter().enumerate() {
+            for item in preset.items {
+                assert!(parse_item(item).is_some(), "{} : {item}", preset.name);
+            }
+            let (id, report) = set.add_preset(index).unwrap();
+            assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+            assert!(report.moved_from.is_empty(), "{} overlaps {:?}", preset.name, report.moved_from);
+            assert_eq!(report.added, preset.items.len());
+            assert!(set.has_preset(index));
+            // A second click fills the same group, it adds no copy.
+            let (again, report) = set.add_preset(index).unwrap();
+            assert_eq!(again, id);
+            assert_eq!(report.added, 0);
+        }
+        assert_eq!(set.groups.len(), PRESETS.len());
+        let cf = set.groups.iter().find(|g| g.name == "Cloudflare").unwrap();
+        assert_eq!(cf.ips.len(), 15);
+    }
 
     fn chain(parts: &[&str]) -> Chain {
         parts.iter().map(|p| (*p).to_owned()).collect()
