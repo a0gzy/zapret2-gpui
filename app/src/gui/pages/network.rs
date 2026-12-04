@@ -26,6 +26,8 @@ pub struct State {
     smart_secondary: Entity<InputState>,
     smart_doh: Entity<InputState>,
     smart_filled: bool,
+    /// The "DoH для сервисов" tab.
+    pub doh: super::doh::State,
 }
 
 impl State {
@@ -41,6 +43,7 @@ impl State {
             smart_secondary: new_input("Запасной IP", window, cx),
             smart_doh: new_input("https://…/dns-query", window, cx),
             smart_filled: false,
+            doh: super::doh::State::new(window, cx),
         }
     }
 
@@ -49,6 +52,7 @@ impl State {
             self.dns_load.run_blocking(bg, dns::get_dns_status);
         }
         self.hosts = Some(smart_hosts::status());
+        self.doh.load(bg);
     }
 }
 
@@ -111,13 +115,14 @@ pub fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -
     }
     page = page.child(super::tab_strip(
         shell,
-        &[("DNS", None), ("Смарт DNS", None), ("Умный hosts", None)],
+        &[("DNS", None), ("Смарт DNS", None), ("Умный hosts", None), ("DoH для сервисов", None)],
         cx,
     ));
     match super::tab_of(shell) {
         0 => page.child(dns_card(shell, cx)),
         1 => page.child(smart_dns_card(shell, cx)),
-        _ => page.child(hosts_card(shell, cx)),
+        2 => page.child(hosts_card(shell, cx)),
+        _ => page.child(super::doh::render(shell, window, cx)),
     }
 }
 

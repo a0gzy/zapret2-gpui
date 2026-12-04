@@ -409,6 +409,42 @@ impl SvcClient {
         self.recorder_call(ClientMessage::RecorderGetStatus).await
     }
 
+    /// One `doh-*` exchange: every such command answers with the state
+    /// of the DoH forwarder.
+    async fn doh_call(
+        &self,
+        msg: ClientMessage,
+    ) -> Result<crate::engine::doh_resolver::DohStatus, String> {
+        let reply = self.roundtrip(&msg).await.map_err(|e| e.to_string())?;
+        match Self::into_response(reply)? {
+            ServerMessage::Response {
+                doh_status: Some(status),
+                ..
+            } => Ok(status),
+            _ => Err("svc returned no doh status".to_string()),
+        }
+    }
+
+    pub async fn doh_start(&self) -> Result<crate::engine::doh_resolver::DohStatus, String> {
+        self.doh_call(ClientMessage::DohStart).await
+    }
+
+    pub async fn doh_stop(&self) -> Result<crate::engine::doh_resolver::DohStatus, String> {
+        self.doh_call(ClientMessage::DohStop).await
+    }
+
+    pub async fn doh_status(&self) -> Result<crate::engine::doh_resolver::DohStatus, String> {
+        self.doh_call(ClientMessage::DohGetStatus).await
+    }
+
+    pub async fn doh_test(
+        &self,
+        name: String,
+        set_id: Option<String>,
+    ) -> Result<crate::engine::doh_resolver::DohStatus, String> {
+        self.doh_call(ClientMessage::DohTest { name, set_id }).await
+    }
+
     /// Asks the svc to stop its engine and terminate. Used by the
     /// updater/installer so the svc executable can be replaced.
     pub async fn shutdown(&self) -> Result<(), String> {

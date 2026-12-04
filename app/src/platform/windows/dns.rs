@@ -873,6 +873,96 @@ pub fn apply_smart_dns(primary: &str, secondary: &str, doh: &str) -> Result<DnsS
     }
 }
 
+/// Comment prefix of the NRPT rules of the svc DoH forwarder; the set id
+/// follows it. Distinct from `Zapret2_SplitDNS`.
+const DOH_SET_RULE_PREFIX: &str = "Zapret2_DohSet_";
+
+/// Builds the script for [`apply_doh_set_rules`]; split out for tests.
+fn doh_set_rules_script(rules: &[(String, Vec<String>)], server: &str) -> Result<String, String> {
+    let ip: std::net::Ipv4Addr = server
+        .parse()
+        .map_err(|_| format!("bad forwarder address: {server}"))?;
+    if !ip.is_loopback() {
+        return Err(format!("forwarder address must be loopback: {server}"));
+    }
+    let mut script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -like '{DOH_SET_RULE_PREFIX}*' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; "
+    );
+    for (id, domains) in rules {
+        let id_ok = !id.is_empty()
+            && id.len() <= 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !id_ok {
+            return Err(format!("bad DoH set id: {id}"));
+        }
+        let mut namespaces = Vec::new();
+        for domain in domains {
+            let clean = crate::engine::doh_resolver::normalize_domain(domain)
+                .ok_or_else(|| format!("bad domain in DoH set {id}: {domain}"))?;
+            namespaces.push(format!("'.{clean}'"));
+            namespaces.push(format!("'{clean}'"));
+        }
+        if namespaces.is_empty() {
+            continue;
+        }
+        script.push_str(&format!(
+            "Add-DnsClientNrptRule -Namespace @({}) -NameServers '{ip}' -Comment '{DOH_SET_RULE_PREFIX}{id}' -ErrorAction Stop; ",
+            namespaces.join(",")
+        ));
+    }
+    script.push_str("Clear-DnsClientCache -ErrorAction SilentlyContinue");
+    Ok(script)
+}
+
+/// Points the domains of each DoH set (`(set id, domains)`) at the local
+/// forwarder `server` (a loopback IPv4 address) with one NRPT rule per
+/// set, replacing the rules of an earlier run, then flushes the DNS cache
+/// so old answers do not linger. Everything is validated again here: the
+/// script runs elevated.
+pub fn apply_doh_set_rules(rules: &[(String, Vec<String>)], server: &str) -> Result<(), String> {
+    let script = doh_set_rules_script(rules, server)?;
+    run_powershell(&script).map_err(|e| format!("Не удалось добавить правила NRPT для DoH: {e}"))
+}
+
+/// Removes every NRPT rule of the DoH forwarder and flushes the DNS cache.
+pub fn clear_doh_set_rules() -> Result<(), String> {
+    run_powershell(&format!(
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -like '{DOH_SET_RULE_PREFIX}*' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
+         Clear-DnsClientCache -ErrorAction SilentlyContinue"
+    ))
+}
+
+#[cfg(test)]
+mod doh_set_rule_tests {
+    use super::*;
+
+    #[test]
+    fn script_names_each_set_and_quotes_domains() {
+        let rules = vec![
+            ("closed".to_owned(), vec!["chatgpt.com".to_owned(), "claude.ai".to_owned()]),
+            ("s2".to_owned(), vec!["twitch.tv".to_owned()]),
+        ];
+        let script = doh_set_rules_script(&rules, "127.0.0.2").unwrap();
+        assert!(script.contains("-Namespace @('.chatgpt.com','chatgpt.com','.claude.ai','claude.ai') -NameServers '127.0.0.2' -Comment 'Zapret2_DohSet_closed'"));
+        assert!(script.contains("'Zapret2_DohSet_s2'"));
+        assert!(script.contains("Remove-DnsClientNrptRule"));
+    }
+
+    #[test]
+    fn script_refuses_injection_and_non_loopback() {
+        let evil = vec![("a".to_owned(), vec!["x.com'; Remove-Item C:\\".to_owned()])];
+        assert!(doh_set_rules_script(&evil, "127.0.0.1").is_err());
+        let bad_id = vec![("a'b".to_owned(), vec!["x.com".to_owned()])];
+        assert!(doh_set_rules_script(&bad_id, "127.0.0.1").is_err());
+        let ok = vec![("a".to_owned(), vec!["x.com".to_owned()])];
+        assert!(doh_set_rules_script(&ok, "8.8.8.8").is_err());
+        assert!(doh_set_rules_script(&ok, "127.0.0.1'").is_err());
+    }
+}
+
 #[cfg(test)]
 mod smart_dns_tests {
     use super::*;

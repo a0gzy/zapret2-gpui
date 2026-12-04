@@ -482,3 +482,13 @@ pub fn apply_smart_dns(primary: &str, secondary: &str, doh: &str) -> Result<DnsS
     .ok_or_else(|| "Не удалось сохранить смарт DNS".to_owned())?;
     set_system_dns(&format!("custom:{new_id}"), None)
 }
+
+/// NRPT rules for the DoH forwarder of the svc (Windows only).
+pub fn apply_doh_set_rules(_rules: &[(String, Vec<String>)], _server: &str) -> Result<(), String> {
+    Err("DoH для отдельных сервисов работает только в Windows".into())
+}
+
+/// Nothing to remove: Linux has no NRPT.
+pub fn clear_doh_set_rules() -> Result<(), String> {
+    Ok(())
+}

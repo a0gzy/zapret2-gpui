@@ -13,7 +13,9 @@ param(
     [int]$Width = 1160,
     [int]$Height = 780,
     [int]$Wheel = 0,
-    [int]$Wait = 6
+    [int]$Wait = 6,
+    # Inner tab of the screen (--tab); -1 = the default one.
+    [int]$Tab = -1
 )
 
 Add-Type -AssemblyName System.Drawing
@@ -32,7 +34,9 @@ public static class Shot {
 '@
 [void][Shot]::SetProcessDPIAware()
 
-$proc = Start-Process -FilePath $Exe -ArgumentList '--preview', '--page', $Page -PassThru
+$launchArgs = @('--preview', '--page', $Page)
+if ($Tab -ge 0) { $launchArgs += @('--tab', "$Tab") }
+$proc = Start-Process -FilePath $Exe -ArgumentList $launchArgs -PassThru
 try {
     $hwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 60 -and $hwnd -eq [IntPtr]::Zero; $i++) {

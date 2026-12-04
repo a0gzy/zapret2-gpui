@@ -116,6 +116,20 @@ pub enum ClientMessage {
     RecorderStop,
     /// State of the recording and the addresses found so far.
     RecorderGetStatus,
+    /// Start (or restart with the saved set list) the local DoH
+    /// forwarder for selected services. Replies with `doh_status`.
+    DohStart,
+    /// Stop the DoH forwarder and remove its NRPT rules.
+    DohStop,
+    /// State of the DoH forwarder.
+    DohGetStatus,
+    /// Resolve `name` over DoH through the set it routes to (or the set
+    /// `set_id`); the result is in `doh_status.last_test`.
+    DohTest {
+        name: String,
+        #[serde(default)]
+        set_id: Option<String>,
+    },
 }
 
 /// A reply or pushed event from the service.
@@ -155,6 +169,9 @@ pub enum ServerMessage {
         /// Answer to the `recorder-*` commands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recorder_status: Option<RecorderStatus>,
+        /// Answer to the `doh-*` commands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doh_status: Option<crate::engine::doh_resolver::DohStatus>,
     },
     /// Pushed to subscribed connections; mirrors `EventSink`.
     Event(SvcEvent),
@@ -182,6 +199,7 @@ impl ServerMessage {
             secret: None,
             rtt_ms: None,
             recorder_status: None,
+            doh_status: None,
         }
     }
 
@@ -195,6 +213,7 @@ impl ServerMessage {
             secret: None,
             rtt_ms: None,
             recorder_status: None,
+            doh_status: None,
         }
     }
 }
