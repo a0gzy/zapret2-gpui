@@ -10420,7 +10420,7 @@ dependencies = [
 
 [[package]]
 name = "zapret2"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "clap",
  "eframe",
