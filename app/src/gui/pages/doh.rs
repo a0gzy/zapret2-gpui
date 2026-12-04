@@ -119,6 +119,12 @@ fn save(shell: &mut Shell, config: DohConfig) -> bool {
     }
 }
 
+/// Host part of a DoH URL, for short messages.
+fn server_host(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 fn open_editor(shell: &mut Shell, id: Option<String>, window: &mut Window, cx: &mut Context<Shell>) {
     let state = &shell.network.doh;
     let set = id
@@ -128,11 +134,11 @@ fn open_editor(shell: &mut Shell, id: Option<String>, window: &mut Window, cx: &
     let (name, url, ip, domains) = match &set {
         Some(set) => (
             set.name.clone(),
-            set.url.clone(),
+            set.servers().join(", "),
             set.bootstrap_ip.clone(),
             set.domains.join(", "),
         ),
-        None => (String::new(), doh_resolver::BUILTIN_DOH_URL.to_owned(), String::new(), String::new()),
+        None => (String::new(), doh_resolver::builtin_set().servers().join(", "), String::new(), String::new()),
     };
     set_text(&state.edit_name, name, window, cx);
     set_text(&state.edit_url, url, window, cx);
@@ -158,10 +164,16 @@ fn save_editor(shell: &mut Shell, cx: &mut Context<Shell>) {
     let mut config = state.config.clone();
     let id = editing.clone().unwrap_or_else(|| config.new_id());
     let enabled = config.sets.iter().find(|s| s.id == id).is_none_or(|s| s.enabled);
+    let mut servers = doh_resolver::split_servers(&text_of(&state.edit_url, cx)).into_iter();
+    let Some(url) = servers.next() else {
+        shell.err("Укажите адрес DoH-сервера");
+        return;
+    };
     let candidate = DohSet {
         id: id.clone(),
         name: text_of(&state.edit_name, cx),
-        url: text_of(&state.edit_url, cx),
+        url,
+        fallback_urls: servers.collect(),
         bootstrap_ip: text_of(&state.edit_ip, cx),
         domains,
         enabled,
@@ -285,15 +297,19 @@ fn main_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         let (text, hex) = match &test.error {
             None => (
                 format!(
-                    "{} → {} за {} мс (набор «{}»)",
+                    "{} → {} за {} мс (набор «{}», сервер {})",
                     test.name,
                     test.addresses.join(", "),
                     test.ms,
-                    test.set_name
+                    test.set_name,
+                    server_host(&test.server)
                 ),
                 theme::GOOD,
             ),
-            Some(error) => (format!("{}: {} ({} мс)", test.name, error, test.ms), theme::WARN),
+            Some(error) => (
+                format!("{}: {} ({} мс, сервер {})", test.name, error, test.ms, server_host(&test.server)),
+                theme::WARN,
+            ),
         };
         card = card.child(div().text_size(px(13.0)).text_color(color(hex)).child(text));
     }
@@ -307,7 +323,7 @@ fn sets_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let editable = !state.action.busy();
     let mut card = theme::card().child(theme::header(
         "Наборы",
-        Some("Набор — это домены и DoH-сервер, который знает для них рабочие адреса. Поддомены входят сами.".into()),
+        Some("Набор — это домены и DoH-серверы, которые знают для них рабочие адреса. Поддомены входят сами.".into()),
         Some(if editable && state.editing.is_none() {
             theme::button("Добавить набор")
                 .id("doh-add")
@@ -417,11 +433,14 @@ fn set_tile(shell: &Shell, set: &DohSet, editable: bool, cx: &mut Context<Shell>
             theme::disabled_button("Удалить").into_any_element()
         });
 
-    let server = if set.bootstrap_ip.is_empty() {
+    let mut server = if set.bootstrap_ip.is_empty() {
         set.url.clone()
     } else {
         format!("{} · {}", set.url, set.bootstrap_ip)
     };
+    if !set.fallback_urls.is_empty() {
+        server.push_str(&format!(" + запасных: {}", set.fallback_urls.len()));
+    }
     theme::tile().child(
         div()
             .flex()
@@ -454,11 +473,11 @@ fn editor(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     };
     theme::tile()
         .child(row("Название", &state.edit_name))
-        .child(row("Адрес DoH", &state.edit_url))
+        .child(row("Серверы DoH", &state.edit_url))
         .child(row("IP сервера", &state.edit_ip))
         .child(row("Домены", &state.edit_domains))
         .child(theme::faint(
-            "Домены — через запятую или пробел, поддомены входят сами. IP сервера нужен, только если его имя не находится обычным DNS.",
+            "Серверы и домены — через запятую или пробел. Первый сервер основной, остальные запасные: если сервер не отвечает или отдаёт 0.0.0.0, служба спрашивает следующий. Поддомены входят сами. IP сервера (только для первого) нужен, если его имя не находится обычным DNS.",
         ))
         .child(
             div()

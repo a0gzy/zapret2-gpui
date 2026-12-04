@@ -74,6 +74,10 @@ pub struct DohSet {
     pub name: String,
     /// `https://host[:port]/path`.
     pub url: String,
+    /// Servers tried after `url` when it fails or answers 0.0.0.0, in
+    /// order. Smart DNS servers come and go, so a set keeps a few.
+    #[serde(default)]
+    pub fallback_urls: Vec<String>,
     /// Address of the DoH server's host; empty = resolve it once through
     /// the system resolver at start.
     #[serde(default)]
@@ -110,9 +114,26 @@ impl Default for DohConfig {
 
 /// Default DoH server of the built-in set: a Russian "smart DNS" that
 /// answers with the addresses of its own proxies for services that block
-/// Russia from their side. Such resolvers come and go; the user can put
-/// a fresh address in.
-pub const BUILTIN_DOH_URL: &str = "https://xbox-dns.ru/dns-query";
+/// Russia from their side. Such resolvers come and go, so the set carries
+/// fallbacks and the user can put fresh addresses in.
+pub const BUILTIN_DOH_URL: &str = "https://dns.magicdns.ru/dns-query";
+
+/// Fallbacks of the built-in set, in order (checked 2026-12-04: each
+/// answered chatgpt.com with a proxy address).
+pub const BUILTIN_FALLBACK_URLS: &[&str] = &[
+    "https://dns.wlrus.cfd/dns-query",
+    "https://dns.bezmezhau.com/dns-query",
+    "https://dns.zapret.moe/dns-query",
+    // Answered, but in about 2 s.
+    "https://dns.dagami.ru/dns-query",
+];
+
+/// Servers earlier versions shipped in the built-in set; a stored set
+/// still pointing at one of them gets the current list.
+const RETIRED_BUILTIN_URLS: &[&str] = &["https://xbox-dns.ru/dns-query"];
+
+/// Most servers one set may list (the main one included).
+pub const MAX_SERVERS: usize = 8;
 
 /// Services closed for Russia from their own side: a plain bypass does
 /// not help there, a resolver that answers with proxy addresses does.
@@ -162,9 +183,35 @@ pub fn builtin_set() -> DohSet {
         id: "closed".to_owned(),
         name: "Сервисы, закрытые для России".to_owned(),
         url: BUILTIN_DOH_URL.to_owned(),
+        fallback_urls: BUILTIN_FALLBACK_URLS.iter().map(|u| (*u).to_owned()).collect(),
         bootstrap_ip: String::new(),
         domains: BUILTIN_DOMAINS.iter().map(|d| (*d).to_owned()).collect(),
         enabled: true,
+    }
+}
+
+impl DohSet {
+    /// Every server of the set, the main one first.
+    pub fn servers(&self) -> Vec<String> {
+        std::iter::once(self.url.clone())
+            .chain(self.fallback_urls.iter().cloned())
+            .collect()
+    }
+
+    /// Replaces a retired built-in server with the current list.
+    fn migrate(&mut self) {
+        if RETIRED_BUILTIN_URLS.contains(&self.url.as_str()) {
+            let fresh = builtin_set();
+            self.url = fresh.url;
+            self.bootstrap_ip.clear();
+            for url in fresh.fallback_urls {
+                if !self.fallback_urls.contains(&url) {
+                    self.fallback_urls.push(url);
+                }
+            }
+        }
+        self.fallback_urls
+            .retain(|u| !RETIRED_BUILTIN_URLS.contains(&u.as_str()));
     }
 }
 
@@ -185,6 +232,10 @@ impl DohConfig {
         config.sets = config
             .sets
             .into_iter()
+            .map(|mut set| {
+                set.migrate();
+                set
+            })
             .filter_map(|set| validate_set(&set).ok())
             .take(MAX_SETS)
             .collect();
@@ -361,6 +412,16 @@ pub fn validate_set(set: &DohSet) -> Result<DohSet, String> {
     }
     let name: String = name.chars().take(MAX_NAME_CHARS).collect();
     let url = normalize_url(&set.url)?;
+    let mut fallback_urls: Vec<String> = Vec::new();
+    for raw in &set.fallback_urls {
+        let fallback = normalize_url(raw)?;
+        if fallback != url && !fallback_urls.contains(&fallback) {
+            fallback_urls.push(fallback);
+        }
+    }
+    if fallback_urls.len() + 1 > MAX_SERVERS {
+        return Err(format!("В наборе больше {MAX_SERVERS} серверов DoH"));
+    }
     let bootstrap_ip = set.bootstrap_ip.trim().to_owned();
     if !bootstrap_ip.is_empty() && bootstrap_ip.parse::<IpAddr>().is_err() {
         return Err(format!("«{bootstrap_ip}» — не IP-адрес"));
@@ -380,10 +441,21 @@ pub fn validate_set(set: &DohSet) -> Result<DohSet, String> {
         id: set.id.clone(),
         name,
         url,
+        fallback_urls,
         bootstrap_ip,
         domains,
         enabled: set.enabled,
     })
+}
+
+/// Server addresses typed in one field: separated by spaces, commas,
+/// semicolons or new lines.
+pub fn split_servers(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -613,6 +685,17 @@ fn rcode(answer: &[u8]) -> u8 {
     answer.get(3).map_or(2, |b| b & 0x0F)
 }
 
+/// Whether an answer is worth returning rather than asking the next
+/// server: not SERVFAIL/REFUSED and not the "0.0.0.0" a dead or
+/// blocking smart DNS gives (xbox-dns.ru did that in 2026-12).
+pub fn usable_answer(answer: &[u8]) -> bool {
+    if matches!(rcode(answer), 2 | 5) {
+        return false;
+    }
+    let addresses = answer_addresses(answer);
+    addresses.is_empty() || addresses.iter().any(|a| a != "0.0.0.0" && a != "::")
+}
+
 /// Index of the set whose domain matches `name`: the name itself or a
 /// subdomain of it; the longest matching domain wins.
 pub fn pick_route(name: &str, routes: &[(String, usize)]) -> Option<usize> {
@@ -640,6 +723,9 @@ pub struct DohTestResult {
     /// Set the name was routed to.
     pub set_name: String,
     pub ms: u64,
+    /// Server that gave the answer (or the last one tried).
+    #[serde(default)]
+    pub server: String,
     pub addresses: Vec<String>,
     /// None = the server answered; otherwise what went wrong.
     #[serde(default)]
@@ -675,11 +761,46 @@ pub struct DohStatus {
 // The forwarder
 // ---------------------------------------------------------------------
 
-/// One upstream DoH server with a client pinned to its address.
-struct Upstream {
-    name: String,
+/// One DoH server with a client pinned to its address.
+struct Server {
     url: String,
     client: reqwest::Client,
+}
+
+/// The servers of one set; `preferred` is the one that answered last,
+/// tried first next time.
+struct Upstream {
+    name: String,
+    servers: Vec<Server>,
+    preferred: std::sync::atomic::AtomicUsize,
+}
+
+impl Upstream {
+    /// Asks the servers starting from the preferred one; the first
+    /// usable answer wins. Err carries the last failure.
+    async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        let count = self.servers.len();
+        let first = self.preferred.load(Ordering::Relaxed) % count.max(1);
+        let mut last_error = "no DoH servers".to_owned();
+        let mut fallback_answer = None;
+        for step in 0..count {
+            let index = (first + step) % count;
+            let server = &self.servers[index];
+            match doh_exchange(&server.client, &server.url, query).await {
+                Ok(answer) if usable_answer(&answer) => {
+                    self.preferred.store(index, Ordering::Relaxed);
+                    return Ok(answer);
+                }
+                Ok(answer) => {
+                    last_error = format!("DoH {}: unusable answer (rcode {})", server.url, rcode(&answer));
+                    fallback_answer.get_or_insert(answer);
+                }
+                Err(e) => last_error = e,
+            }
+        }
+        // Every server failed; a real answer (even 0.0.0.0) beats SERVFAIL.
+        fallback_answer.ok_or(last_error)
+    }
 }
 
 #[derive(Default)]
@@ -740,10 +861,13 @@ pub fn global() -> &'static DohService {
 
 /// Pinned socket address of a DoH server's host: the bootstrap IP, the
 /// host itself when it is an IP, or one system lookup.
-fn pin_address(set: &DohSet) -> Result<Option<SocketAddr>, String> {
-    let (host, port) = url_host_port(&set.url);
-    if let Ok(ip) = set.bootstrap_ip.trim().parse::<IpAddr>() {
-        return Ok(Some(SocketAddr::new(ip, port)));
+/// The set's bootstrap IP belongs to its main server only.
+fn pin_address(set: &DohSet, url: &str) -> Result<Option<SocketAddr>, String> {
+    let (host, port) = url_host_port(url);
+    if url == set.url {
+        if let Ok(ip) = set.bootstrap_ip.trim().parse::<IpAddr>() {
+            return Ok(Some(SocketAddr::new(ip, port)));
+        }
     }
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
@@ -761,8 +885,8 @@ fn pin_address(set: &DohSet) -> Result<Option<SocketAddr>, String> {
         .ok_or_else(|| format!("У {host} нет адресов. Укажите IP сервера в наборе «{}».", set.name))
 }
 
-fn build_client(set: &DohSet, pinned: Option<SocketAddr>) -> Result<reqwest::Client, String> {
-    let (host, _) = url_host_port(&set.url);
+fn build_client(url: &str, pinned: Option<SocketAddr>) -> Result<reqwest::Client, String> {
+    let (host, _) = url_host_port(url);
     let mut builder = reqwest::Client::builder()
         .timeout(UPSTREAM_TIMEOUT)
         .connect_timeout(Duration::from_secs(4))
@@ -832,11 +956,12 @@ impl Shared {
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
             return servfail(query);
         };
-        match doh_exchange(&upstream.client, &upstream.url, query).await {
+        match upstream.exchange(query).await {
             Ok(mut answer) => {
                 answer[0] = id[0];
                 answer[1] = id[1];
-                if let Some(ttl) = cache_ttl(&answer) {
+                let ttl = if usable_answer(&answer) { cache_ttl(&answer) } else { None };
+                if let Some(ttl) = ttl {
                     let mut cache = self.cache.lock();
                     if cache.len() >= CACHE_MAX {
                         let now = Instant::now();
@@ -1041,11 +1166,26 @@ impl DohService {
         let mut upstreams = Vec::new();
         let mut routes = Vec::new();
         for (index, set) in sets.iter().enumerate() {
-            let pinned = pin_address(set)?;
+            // A server whose host cannot be found is skipped; the set
+            // fails only when none is left.
+            let mut servers = Vec::new();
+            let mut first_error = None;
+            for url in set.servers() {
+                match pin_address(set, &url).and_then(|pinned| build_client(&url, pinned)) {
+                    Ok(client) => servers.push(Server { url, client }),
+                    Err(e) => {
+                        self.log("warn", &format!("DoH: {url} skipped: {e}"));
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            if servers.is_empty() {
+                return Err(first_error.unwrap_or_else(|| format!("В наборе «{}» нет серверов", set.name)));
+            }
             upstreams.push(Upstream {
                 name: set.name.clone(),
-                url: set.url.clone(),
-                client: build_client(set, pinned)?,
+                servers,
+                preferred: std::sync::atomic::AtomicUsize::new(0),
             });
             for domain in &set.domains {
                 routes.push((domain.clone(), index));
@@ -1140,36 +1280,51 @@ impl DohService {
         .ok_or_else(|| "Нет набора для проверки".to_owned())?
         .clone();
 
-        let pinned = {
-            let set = set.clone();
-            tokio::task::spawn_blocking(move || pin_address(&set))
-                .await
-                .map_err(|e| e.to_string())??
-        };
-        let client = build_client(&set, pinned)?;
+        // Servers in order, like the forwarder: the first good answer is
+        // reported; otherwise the last server's outcome.
         let query = build_query(&name, 1, 0x5a5a);
-        let started = Instant::now();
-        let outcome = doh_exchange(&client, &set.url, &query).await;
-        let ms = started.elapsed().as_millis() as u64;
-        let result = match outcome {
-            Ok(answer) => {
-                let addresses = answer_addresses(&answer);
-                let error = match rcode(&answer) {
-                    0 if addresses.is_empty() => Some("Сервер ответил без адресов".to_owned()),
-                    0 => None,
-                    3 => Some("Сервер ответил: такого имени нет".to_owned()),
-                    code => Some(format!("Сервер ответил ошибкой (код {code})")),
-                };
-                DohTestResult { name, set_name: set.name.clone(), ms, addresses, error }
+        let mut result = DohTestResult { name: name.clone(), set_name: set.name.clone(), ..Default::default() };
+        for url in set.servers() {
+            let started = Instant::now();
+            let pinned = {
+                let set = set.clone();
+                let url = url.clone();
+                tokio::task::spawn_blocking(move || pin_address(&set, &url))
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            let outcome = match pinned.and_then(|pinned| build_client(&url, pinned)) {
+                Ok(client) => doh_exchange(&client, &url, &query).await,
+                Err(e) => Err(e),
+            };
+            let ms = started.elapsed().as_millis() as u64;
+            result = match outcome {
+                Ok(answer) => {
+                    let addresses = answer_addresses(&answer);
+                    let error = match rcode(&answer) {
+                        _ if !usable_answer(&answer) && rcode(&answer) == 0 => {
+                            Some("Сервер ответил 0.0.0.0 — не работает".to_owned())
+                        }
+                        0 if addresses.is_empty() => Some("Сервер ответил без адресов".to_owned()),
+                        0 => None,
+                        3 => Some("Сервер ответил: такого имени нет".to_owned()),
+                        code => Some(format!("Сервер ответил ошибкой (код {code})")),
+                    };
+                    DohTestResult { name: name.clone(), set_name: set.name.clone(), ms, server: url, addresses, error }
+                }
+                Err(e) => DohTestResult {
+                    name: name.clone(),
+                    set_name: set.name.clone(),
+                    ms,
+                    server: url,
+                    addresses: Vec::new(),
+                    error: Some(e),
+                },
+            };
+            if result.error.is_none() {
+                break;
             }
-            Err(e) => DohTestResult {
-                name,
-                set_name: set.name.clone(),
-                ms,
-                addresses: Vec::new(),
-                error: Some(e),
-            },
-        };
+        }
         *self.last_test.lock() = Some(result);
         Ok(self.status())
     }
@@ -1349,5 +1504,87 @@ mod tests {
         let partial: DohConfig =
             serde_json::from_str(r#"{"sets":[{"id":"a","name":"A","url":"https://a.com/dns-query"}]}"#).unwrap();
         assert!(partial.sets[0].enabled && partial.sets[0].domains.is_empty());
+    }
+
+    /// Network check of public smart DNS servers through the same client
+    /// the forwarder uses:
+    /// `cargo test doh_servers_answer -- --ignored --nocapture`
+    /// (DOH_URLS="url url ..." checks other servers).
+    #[tokio::test]
+    #[ignore]
+    async fn doh_servers_answer() {
+        let urls = std::env::var("DOH_URLS").unwrap_or_else(|_| builtin_set().servers().join(" "));
+        for url in urls.split_whitespace() {
+            let url = normalize_url(url).unwrap();
+            let set = DohSet { url: url.clone(), fallback_urls: Vec::new(), ..builtin_set() };
+            let pinned = tokio::task::spawn_blocking({
+                let (set, url) = (set.clone(), url.clone());
+                move || pin_address(&set, &url)
+            })
+            .await
+            .unwrap();
+            let started = Instant::now();
+            let outcome = match pinned {
+                Ok(pinned) => {
+                    let client = build_client(&url, pinned).unwrap();
+                    doh_exchange(&client, &url, &build_query("chatgpt.com", 1, 1))
+                        .await
+                        .map(|a| format!("rcode={} {:?} usable={}", rcode(&a), answer_addresses(&a), usable_answer(&a)))
+                }
+                Err(e) => Err(e),
+            };
+            println!("{url:45} {:5}ms {outcome:?}", started.elapsed().as_millis());
+        }
+    }
+
+    #[test]
+    fn zero_answers_are_not_usable() {
+        let good = answer_with("a.com", &[60], &[]);
+        assert!(usable_answer(&good));
+        let mut zero = build_query("a.com", 1, 7);
+        zero[2] = 0x81;
+        zero[3] = 0x80;
+        zero[7] = 1;
+        zero.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+        assert!(!usable_answer(&zero));
+        let mut servfail_answer = good.clone();
+        servfail_answer[3] = 0x82;
+        assert!(!usable_answer(&servfail_answer));
+        let mut nxdomain = build_query("a.com", 1, 7);
+        nxdomain[2] = 0x81;
+        nxdomain[3] = 0x83;
+        assert!(usable_answer(&nxdomain));
+    }
+
+    #[test]
+    fn retired_builtin_server_is_replaced() {
+        let mut set = DohSet {
+            url: "https://xbox-dns.ru/dns-query".into(),
+            fallback_urls: vec!["https://my.dns/dns-query".into()],
+            bootstrap_ip: "1.2.3.4".into(),
+            ..builtin_set()
+        };
+        set.migrate();
+        assert_eq!(set.url, BUILTIN_DOH_URL);
+        assert!(set.bootstrap_ip.is_empty());
+        assert_eq!(set.fallback_urls[0], "https://my.dns/dns-query");
+        assert_eq!(set.fallback_urls.len(), 1 + BUILTIN_FALLBACK_URLS.len());
+        let mut own = DohSet { url: "https://my.dns/dns-query".into(), fallback_urls: vec![], ..builtin_set() };
+        own.migrate();
+        assert_eq!(own.url, "https://my.dns/dns-query");
+        assert!(own.fallback_urls.is_empty());
+    }
+
+    #[test]
+    fn fallbacks_are_normalized_and_deduped() {
+        let set = DohSet {
+            fallback_urls: vec!["dns.a.ru".into(), "https://dns.a.ru/dns-query".into(), BUILTIN_DOH_URL.into()],
+            ..builtin_set()
+        };
+        let checked = validate_set(&set).unwrap();
+        assert_eq!(checked.fallback_urls, vec!["https://dns.a.ru/dns-query".to_owned()]);
+        assert_eq!(split_servers("a.ru, b.ru;c.ru\nd.ru"), vec!["a.ru", "b.ru", "c.ru", "d.ru"]);
+        let bad = DohSet { fallback_urls: vec!["http://x.ru".into()], ..builtin_set() };
+        assert!(validate_set(&bad).is_err());
     }
 }
