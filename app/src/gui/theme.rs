@@ -405,3 +405,20 @@ pub fn format_uptime(secs: u64) -> String {
         format!("{s} с")
     }
 }
+
+/// A list that scrolls inside itself, with a scrollbar, once it is taller
+/// than `max_h`: long lists must not stretch the page without end. `id`
+/// has to be unique on the screen.
+pub fn scroll_box(
+    id: impl Into<gpui_kit::ElementId>,
+    max_h: f32,
+) -> gpui_kit::component::scroll::Scrollable<Div> {
+    use gpui_kit::component::scroll::ScrollableElement;
+    div()
+        .flex()
+        .flex_col()
+        .max_h(px(max_h))
+        .pr_3()
+        .overflow_y_scrollbar()
+        .id(id)
+}

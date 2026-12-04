@@ -357,7 +357,7 @@ fn group_card(
                     .child(div().text_size(px(12.0)).text_color(color(theme::TEXT_3)).child("×")),
             );
         }
-        card = card.child(items);
+        card = card.child(theme::scroll_box(("group-items", index), 230.0).child(items));
         if count > SHOWN {
             card = card.child(theme::faint(format!("Показаны первые {SHOWN} из {count}.")));
         }

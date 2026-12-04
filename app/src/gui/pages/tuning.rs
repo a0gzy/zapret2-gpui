@@ -464,6 +464,7 @@ fn results_card(shell: &Shell, tune: &TuneState, cx: &mut Context<Shell>) -> imp
 
     let mut header = div()
         .flex()
+        .pr_3()
         .items_center()
         .gap_3()
         .px_3()
@@ -484,6 +485,7 @@ fn results_card(shell: &Shell, tune: &TuneState, cx: &mut Context<Shell>) -> imp
         .child(theme::title("Результаты точной проверки", 16.0))
         .child(div().h(px(4.0)))
         .child(header);
+    let mut rows = div().flex().flex_col().gap_1();
     for (row_index, r) in tune.ranked().into_iter().enumerate() {
         let status = |s: ProbeStatus, ms: Option<u64>, width: f32| {
             cell(width)
@@ -559,9 +561,9 @@ fn results_card(shell: &Shell, tune: &TuneState, cx: &mut Context<Shell>) -> imp
             };
             row = row.child(action);
         }
-        table = table.child(row);
+        rows = rows.child(row);
     }
-    table
+    table.child(theme::scroll_box("tune-rows", 480.0).child(rows))
 }
 
 fn log_card(tune: &TuneState) -> impl IntoElement {

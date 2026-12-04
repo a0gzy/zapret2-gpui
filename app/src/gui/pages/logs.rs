@@ -1,72 +1,180 @@
-//! The service log, newest at the bottom.
+//! The service log, newest at the bottom: a read-only text field that
+//! fills the screen, scrolls by itself, follows new lines and lets the
+//! user select and copy text.
 
+use std::sync::Arc;
+
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context};
+use gpui_kit::{div, px, ClipboardItem, Context, Entity, Window};
 
 use crate::backend::{Link, Snapshot};
+use crate::engine::supervisor::LogEntry;
 use crate::shell::Shell;
-use crate::theme::{self, color};
+use crate::theme;
 
-/// Rows drawn at once: the tail of the log is what matters while watching.
-const SHOWN: usize = 400;
+pub struct State {
+    view: Entity<TextareaState>,
+    /// Log the view shows; a new Arc from the backend means new lines.
+    shown: Option<Arc<Vec<LogEntry>>>,
+    /// Jump to the newest line whenever lines arrive.
+    follow: bool,
+    /// New lines wait while the user holds a selection.
+    held: bool,
+}
 
-pub fn render(shell: &mut Shell, snap: &Snapshot, cx: &mut Context<Shell>) -> impl IntoElement {
+impl State {
+    pub fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        Self {
+            view: cx.new(|cx| TextareaState::new(window, cx)),
+            shown: None,
+            follow: true,
+            held: false,
+        }
+    }
+}
+
+/// The whole log as text, one entry per line.
+fn log_text(logs: &[LogEntry]) -> String {
+    let mut text = String::with_capacity(logs.len() * 80);
+    for entry in logs {
+        let mark = match entry.level.as_str() {
+            "error" | "stderr" => "ОШИБКА  ",
+            "warn" => "ВНИМАНИЕ  ",
+            _ => "",
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&clock(entry.timestamp));
+        text.push_str("  ");
+        text.push_str(mark);
+        text.push_str(entry.message.trim_end());
+    }
+    text
+}
+
+/// Puts the current log into the view unless the user is selecting text.
+fn sync(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut Context<Shell>) {
+    let preview = shell.preview;
+    let state = &mut shell.logs;
+    if state.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &snap.logs)) {
+        return;
+    }
+    // Layout checks (--preview) talk to no service: show sample lines.
+    let sample;
+    let logs: &[LogEntry] = if preview && snap.logs.is_empty() {
+        sample = (0..120u64)
+            .map(|i| LogEntry {
+                timestamp: 1_764_000_000 + i * 7,
+                level: match i % 17 {
+                    5 => "warn",
+                    11 => "error",
+                    _ => "info",
+                }
+                .to_owned(),
+                message: format!("sample line {i}: winws2 profile {} applied, filter tcp 80,443 udp 443", i % 5),
+            })
+            .collect::<Vec<_>>();
+        &sample
+    } else {
+        &snap.logs
+    };
+    let selecting = !state.view.read(cx).selected_range().is_empty();
+    if selecting && state.shown.is_some() {
+        state.held = true;
+        return;
+    }
+    let text = log_text(logs);
+    let follow = state.follow;
+    state.view.update(cx, |view, cx| {
+        let y = view.scroll_y_f64();
+        view.set_value(text, window, cx);
+        // Clamped to the content after layout: a huge offset is the end.
+        view.set_scroll_y_f64(if follow { -1.0e9 } else { y }, cx);
+    });
+    state.shown = Some(snap.logs.clone());
+    state.held = false;
+}
+
+pub fn render(shell: &mut Shell, snap: &Snapshot, window: &mut Window, cx: &mut Context<Shell>) -> impl IntoElement {
+    sync(shell, snap, window, cx);
     let total = snap.logs.len();
     let core = shell.core.clone();
+    let state = &shell.logs;
+
+    let status = if state.held {
+        "Новые строки ждут, пока выделен текст — щёлкните в журнале, чтобы снять выделение.".to_owned()
+    } else if total == 0 {
+        match snap.link {
+            Link::Online(_) => "Журнал пуст.".to_owned(),
+            _ => "Служба не запущена: журнал появится, когда вы включите обход.".to_owned(),
+        }
+    } else {
+        format!("Строк: {total}. Текст можно выделить мышью и скопировать Ctrl+C.")
+    };
+
+    let follow = state.follow;
     let header = div()
         .flex()
         .items_center()
         .justify_between()
-        .child(theme::muted(if total > SHOWN {
-            format!("Показаны последние {SHOWN} строк из {total}")
-        } else {
-            format!("Строк: {total}")
-        }))
+        .gap_4()
+        .child(theme::muted(status).flex_1().min_w_0())
         .child(
-            theme::button("Очистить")
-                .id("logs-clear")
-                .on_click(cx.listener(move |shell, _, _, _| {
-                    let core = core.clone();
-                    shell.bg.run(async move { core.clear_logs().await });
-                })),
-        );
-
-    let mut list = theme::card().gap_1();
-    if total == 0 {
-        list = list.child(theme::muted(match snap.link {
-            Link::Online(_) => "Журнал пуст.",
-            _ => "Служба не запущена: журнал появится, когда вы включите обход.",
-        }));
-    }
-    for entry in snap.logs.iter().skip(total.saturating_sub(SHOWN)) {
-        let hex = match entry.level.as_str() {
-            "error" | "stderr" => theme::BAD,
-            "warn" => theme::WARN,
-            _ => theme::TEXT_2,
-        };
-        list = list.child(
             div()
                 .flex()
-                .gap_3()
-                .text_size(px(12.5))
+                .flex_none()
+                .items_center()
+                .gap_2()
                 .child(
-                    div()
-                        .flex_none()
-                        .w(px(62.0))
-                        .text_color(color(theme::TEXT_3))
-                        .child(clock(entry.timestamp)),
+                    theme::segment("Следить за новыми", follow)
+                        .id("logs-follow")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.logs.follow = !shell.logs.follow;
+                            if shell.logs.follow {
+                                // Catch up at once, held lines included.
+                                shell.logs.shown = None;
+                                shell.logs.view.update(cx, |view, cx| {
+                                    view.set_selected_range(0..0, cx);
+                                    view.set_scroll_y_f64(-1.0e9, cx);
+                                });
+                            }
+                            cx.notify();
+                        })),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(color(hex))
-                        .child(entry.message.clone()),
+                    theme::button("Копировать всё")
+                        .id("logs-copy")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            let text = shell.logs.view.read(cx).value().to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            shell.ok("Журнал скопирован");
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::button("Очистить")
+                        .id("logs-clear")
+                        .on_click(cx.listener(move |shell, _, _, _| {
+                            let core = core.clone();
+                            shell.bg.run(async move { core.clear_logs().await });
+                        })),
                 ),
         );
-    }
 
-    div().flex().flex_col().gap_3().child(header).child(list)
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(header)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(200.0))
+                .child(Textarea::new(&state.view).readonly(true).h_full()),
+        )
 }
 
 /// Local wall-clock time of a log entry (the timestamp is Unix millis or

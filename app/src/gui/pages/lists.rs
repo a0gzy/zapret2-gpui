@@ -309,7 +309,7 @@ fn list_card(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> imp
                 ),
         );
     }
-    card = card.child(rows);
+    card = card.child(theme::scroll_box("list-domains", 440.0).child(rows));
     if shown.len() > SHOWN {
         card = card.child(theme::faint(format!(
             "Показаны первые {SHOWN} из {}. Уточните поиск, чтобы найти остальные.",

@@ -248,6 +248,7 @@ pub struct Shell {
     pub collector: pages::collector::State,
     pub strategies_page: pages::strategies::State,
     pub config_test: pages::config_test::State,
+    pub logs: pages::logs::State,
     toasts: Vec<Toast>,
     last_second: Instant,
     _tray: Option<tray_icon::TrayIcon>,
@@ -330,6 +331,7 @@ impl Shell {
             collector: pages::collector::State::new(window, cx),
             strategies_page: pages::strategies::State::default(),
             config_test: pages::config_test::State::new(window, cx),
+            logs: pages::logs::State::new(window, cx),
             settings,
             tabs: std::iter::once((page, tab)).filter(|(_, tab)| *tab > 0).collect(),
             bg,
@@ -606,6 +608,40 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The area under the page title. The log fills it and scrolls inside
+    /// itself; every other screen scrolls as a whole, with a scrollbar and
+    /// its own scroll position (a fresh screen opens at the top).
+    fn page_body(&self, content: gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+        use gpui_kit::component::scroll::ScrollableElement;
+        if self.page == Page::Logs {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .px_7()
+                .pb_6()
+                .child(content)
+                .into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .px_7()
+                    .pb_8()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id(SharedString::from(format!("page-{:?}", self.page)))
+                    .child(content),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for notice in self.core.take_notices() {
@@ -629,7 +665,7 @@ impl Render for Shell {
             Page::Network => pages::network::render(self, window, cx).into_any_element(),
             Page::Telegram => pages::telegram::render(self, &snap, window, cx).into_any_element(),
             Page::Diagnostics => pages::diagnostics::render(self, &snap, window, cx).into_any_element(),
-            Page::Logs => pages::logs::render(self, &snap, cx).into_any_element(),
+            Page::Logs => pages::logs::render(self, &snap, window, cx).into_any_element(),
             Page::Settings => pages::settings::render(self, &snap, cx).into_any_element(),
         };
 
@@ -661,16 +697,7 @@ impl Render for Shell {
                                     .pb_4()
                                     .child(theme::title(self.page.title(), 24.0)),
                             )
-                            .child(
-                                div()
-                                    .id("page")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .px_7()
-                                    .pb_8()
-                                    .child(content),
-                            ),
+                            .child(self.page_body(content)),
                     ),
             )
             .child(self.toasts())

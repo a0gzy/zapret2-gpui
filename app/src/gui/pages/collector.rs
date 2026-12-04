@@ -576,9 +576,11 @@ fn result_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         Some(format!("Доменов: {domains} · адресов без имени: {bare} · отмечено: {selected}").into()),
         Some(controls.into_any_element()),
     ));
+    let mut list = div().flex().flex_col().gap_2();
     for (index, row) in state.rows.iter().take(SHOWN).enumerate() {
-        card = card.child(result_row(shell, index, row, cx));
+        list = list.child(result_row(shell, index, row, cx));
     }
+    card = card.child(theme::scroll_box("collector-rows", 460.0).child(list));
     if state.rows.len() > SHOWN {
         card = card.child(theme::faint(format!(
             "Показаны первые {SHOWN} из {}. Добавляются все отмеченные.",

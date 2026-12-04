@@ -355,8 +355,9 @@ fn chosen_card(
     if apps.is_empty() {
         card = card.child(theme::muted("Пока пусто. Нажмите на программу справа, чтобы добавить её сюда."));
     }
+    let mut list = div().flex().flex_col().gap_1();
     for (index, path) in apps.iter().enumerate() {
-        card = card.child(program_row(
+        list = list.child(program_row(
             shell,
             ("app-chosen", index),
             name_of(path),
@@ -365,6 +366,9 @@ fn chosen_card(
             cx,
             toggle_app,
         ));
+    }
+    if !apps.is_empty() {
+        card = card.child(theme::scroll_box("apps-chosen", 400.0).child(list));
     }
     card.child(div().h(px(4.0)))
         .child(theme::divider())
@@ -449,6 +453,7 @@ pub(super) fn running_card(
     }
     let mut seen = BTreeSet::new();
     let mut index = 0;
+    let mut list = div().flex().flex_col().gap_1();
     for app in &state.running {
         let path = app_split::normalize_app_path(&app.path);
         if apps.contains(&path) || !seen.insert(path.clone()) {
@@ -463,8 +468,11 @@ pub(super) fn running_card(
         if index >= SHOWN {
             break;
         }
-        card = card.child(program_row(shell, (row_id, index), app.name.clone(), path, false, cx, on_click));
+        list = list.child(program_row(shell, (row_id, index), app.name.clone(), path, false, cx, on_click));
         index += 1;
+    }
+    if index > 0 {
+        card = card.child(theme::scroll_box(row_id, 460.0).child(list));
     }
     if index == 0 && !state.load.busy() {
         card = card.child(theme::muted(if shell.preview {

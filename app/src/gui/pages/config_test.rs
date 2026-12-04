@@ -207,6 +207,7 @@ fn strategies_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoEleme
             None,
         ))
         .child(quick);
+    let mut sections = div().flex().flex_col().gap_3();
     for (label, belongs) in families {
         let members: Vec<(String, String)> = shell
             .strategies
@@ -235,9 +236,9 @@ fn strategies_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoEleme
                     })),
             );
         }
-        card = card.child(theme::caps(label)).child(chips);
+        sections = sections.child(theme::caps(label)).child(chips);
     }
-    card
+    card.child(theme::scroll_box("ct-strategies", 330.0).child(sections))
 }
 
 fn lists_card(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -> impl IntoElement {
@@ -516,6 +517,7 @@ fn results_card(shell: &mut Shell, state: &TestState, cx: &mut Context<Shell>) -
         Some("Сверху лучшие: больше успешных проверок, меньше признаков обрыва, ниже пинг. Нажмите на строку, чтобы увидеть адреса.".into()),
         Some(actions.into_any_element()),
     ));
+    let mut list = div().flex().flex_col().gap_2();
     for r in ranked {
         let key = format!("{}#{}", r.id, r.baseline);
         let open = shell.config_test.open.as_deref() == Some(key.as_str());
@@ -561,12 +563,12 @@ fn results_card(shell: &mut Shell, state: &TestState, cx: &mut Context<Shell>) -
         if r.baseline {
             row = row.border_1().border_color(color(theme::BORDER));
         }
-        card = card.child(row);
+        list = list.child(row);
         if open {
-            card = card.child(details(&r));
+            list = list.child(details(&r));
         }
     }
-    card
+    card.child(theme::scroll_box("ct-results", 520.0).child(list))
 }
 
 fn token(label: &str, c: Check) -> impl IntoElement {
