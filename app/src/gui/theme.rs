@@ -2,7 +2,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, point, px, rgb, AnyElement, App, BoxShadow, Div,
@@ -278,6 +279,37 @@ pub fn link(text: impl Into<SharedString>) -> Div {
         .cursor_pointer()
         .hover(|s| s.text_color(color(TEXT)))
         .child(text.into())
+}
+
+/// A pick that can be on or off, e.g. a service in a catalog. Give it an
+/// id and a click handler at the call site.
+pub fn chip(text: impl Into<SharedString>, on: bool) -> Div {
+    let accent = accent();
+    let base = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .h(px(28.0))
+        .rounded(px(999.0))
+        .border_1()
+        .text_size(px(12.5))
+        .cursor_pointer();
+    if on {
+        base.bg(tint(accent, 0.16))
+            .border_color(tint(accent, 0.55))
+            .text_color(color(TEXT))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(Icon::new(IconName::Check).size_3())
+            .child(text.into())
+    } else {
+        base.bg(color(RAISED))
+            .border_color(color(BORDER))
+            .text_color(color(TEXT_2))
+            .hover(|s| s.bg(color(HOVER)).text_color(color(TEXT)))
+            .child(text.into())
+    }
 }
 
 /// One option of a segmented control; wrap several in [`segments`].

@@ -35,6 +35,8 @@ pub enum Page {
     Collector,
     Apps,
     Network,
+    // Hidden from the navigation for now; the page stays for a later return.
+    #[allow(dead_code)]
     Telegram,
     Diagnostics,
     Logs,
@@ -120,7 +122,8 @@ const NAVIGATION: [(&str, &[Page]); 4] = [
             Page::Apps,
         ],
     ),
-    ("СЕТЬ", &[Page::Network, Page::Telegram]),
+    // Telegram bridge: hidden until it works end to end (2026-12-04).
+    ("СЕТЬ", &[Page::Network]),
     ("СЕРВИС", &[Page::Diagnostics, Page::Logs, Page::Settings]),
 ];
 
@@ -562,8 +565,72 @@ impl Shell {
                         if self.elevated { "Администратор" } else { "Обычные" },
                         if self.elevated { theme::GOOD } else { theme::WARN },
                     ))
+                    .child(self.update_row(cx))
                     .child(theme::faint(format!("Версия {}", env!("CARGO_PKG_VERSION")))),
             )
+    }
+
+    /// The update check in the sidebar footer, always in sight: one
+    /// click checks, and a found update opens the settings tab that
+    /// installs it.
+    fn update_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::backend::UpdateStage;
+
+        enum Click {
+            Check,
+            Open,
+            Nothing,
+        }
+        let view = self.core.update_view();
+        let (text, hex, click): (String, u32, Click) = match view.stage {
+            UpdateStage::Checking => ("проверяем…".into(), theme::TEXT_3, Click::Nothing),
+            UpdateStage::Downloading(percent) => (format!("загрузка {percent}%"), theme::WARN, Click::Open),
+            UpdateStage::Installing => ("установка…".into(), theme::WARN, Click::Open),
+            UpdateStage::Idle => match &view.info {
+                Some(info) if info.update_available => {
+                    (format!("есть {}", info.latest_version), theme::accent(), Click::Open)
+                }
+                _ if view.error.is_some() => ("ошибка, повторить".into(), theme::BAD, Click::Check),
+                Some(_) => ("нет новых".into(), theme::GOOD, Click::Check),
+                None => ("проверить".into(), theme::accent(), Click::Check),
+            },
+        };
+        let mut status = div()
+            .id("sidebar-update")
+            .text_size(px(12.0))
+            .text_color(color(hex))
+            .child(text);
+        match click {
+            Click::Check => {
+                status = status
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        let core = shell.core.clone();
+                        shell.bg.handle.spawn(async move { core.check_updates(true).await });
+                        cx.notify();
+                    }));
+            }
+            Click::Open => {
+                status = status
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.tabs.insert(Page::Settings, 2);
+                        shell.go(Page::Settings, cx);
+                        cx.notify();
+                    }));
+            }
+            Click::Nothing => {}
+        }
+        div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .text_size(px(12.0))
+            .gap_2()
+            .child(div().text_color(color(theme::TEXT_3)).child("Обновления"))
+            .child(status)
     }
 
     fn toasts(&self) -> impl IntoElement {

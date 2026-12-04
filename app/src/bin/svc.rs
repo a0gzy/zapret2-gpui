@@ -179,9 +179,25 @@ async fn main() {
     }
     tokio::task::spawn_blocking(|| {
         engine::doh_resolver::cleanup_stale_rules();
-        if engine::doh_resolver::DohConfig::load().enabled {
-            if let Err(e) = engine::doh_resolver::global().start() {
-                eprintln!("svc: failed to auto-start the DoH forwarder: {e}");
+        // At boot the svc starts before the network: the DoH server's
+        // name cannot be resolved yet and the first start fails. Retry
+        // for a few minutes while the switch stays on and nobody has
+        // started it meanwhile.
+        const ATTEMPTS: u32 = 18;
+        for attempt in 1..=ATTEMPTS {
+            if !engine::doh_resolver::DohConfig::load().enabled
+                || engine::doh_resolver::global().status().running
+            {
+                break;
+            }
+            match engine::doh_resolver::global().start() {
+                Ok(_) => break,
+                Err(e) => {
+                    eprintln!("svc: DoH auto-start attempt {attempt}/{ATTEMPTS} failed: {e}");
+                    if attempt < ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                    }
+                }
             }
         }
     });

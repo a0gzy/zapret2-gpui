@@ -115,14 +115,15 @@ pub fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -
     }
     page = page.child(super::tab_strip(
         shell,
-        &[("DNS", None), ("Смарт DNS", None), ("Умный hosts", None), ("DoH для сервисов", None)],
+        &[("DNS", None), ("Смарт DNS и ИИ", None), ("Умный hosts", None)],
         cx,
     ));
     match super::tab_of(shell) {
         0 => page.child(dns_card(shell, cx)),
-        1 => page.child(smart_dns_card(shell, cx)),
-        2 => page.child(hosts_card(shell, cx)),
-        _ => page.child(super::doh::render(shell, window, cx)),
+        1 => page
+            .child(super::doh::render(shell, window, cx))
+            .child(smart_dns_card(shell, cx)),
+        _ => page.child(hosts_card(shell, cx)),
     }
 }
 
@@ -304,8 +305,8 @@ fn smart_dns_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
 
     theme::card()
         .child(theme::header(
-            "Смарт DNS",
-            Some("DNS, который отдаёт рабочие адреса сервисов, закрытых для России с их стороны: ChatGPT, Spotify, Twitch и других. Обход zapret такое не лечит.".into()),
+            "Смарт DNS для всей системы (через Windows)",
+            Some("Запасной путь: смарт DNS ставится системным DNS Windows (DoH — только в Windows 11). Обычно хватает наборов выше: они работают и в Windows 10 и не трогают остальной DNS.".into()),
             active.then(|| {
                 theme::pill(if with_doh { "АКТИВЕН · DoH" } else { "АКТИВЕН" }, theme::GOOD).into_any_element()
             }),

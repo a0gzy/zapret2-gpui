@@ -178,6 +178,36 @@ pub const BUILTIN_DOMAINS: &[&str] = &[
     "intel.com",
 ];
 
+/// Services the set editor offers as ready picks: name and the domains
+/// the service needs. Smart DNS servers answer these with proxy
+/// addresses; the built-in set covers most of them.
+#[allow(dead_code)]
+pub const SERVICE_CATALOG: &[(&str, &[&str])] = &[
+    ("ChatGPT", &["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"]),
+    ("Sora", &["sora.com"]),
+    ("Claude", &["anthropic.com", "claude.ai", "claude.com"]),
+    (
+        "Gemini",
+        &["gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com"],
+    ),
+    ("NotebookLM", &["notebooklm.google.com"]),
+    ("Copilot", &["copilot.microsoft.com", "sydney.bing.com"]),
+    ("GitHub Copilot", &["githubcopilot.com", "copilot-proxy.githubusercontent.com"]),
+    ("Grok", &["grok.com", "x.ai"]),
+    ("Perplexity", &["perplexity.ai"]),
+    ("Cursor", &["cursor.com", "cursor.sh"]),
+    ("Windsurf", &["windsurf.com", "codeium.com"]),
+    ("Midjourney", &["midjourney.com"]),
+    ("Suno", &["suno.com", "suno.ai"]),
+    ("ElevenLabs", &["elevenlabs.io"]),
+    ("Character.AI", &["character.ai"]),
+    ("Spotify", &["spotify.com", "scdn.co", "spotifycdn.com"]),
+    ("Twitch", &["twitch.tv", "ttvnw.net", "jtvnw.net"]),
+    ("Notion", &["notion.so", "notion.com", "notion.site"]),
+    ("Canva", &["canva.com"]),
+    ("Intel", &["intel.com"]),
+];
+
 pub fn builtin_set() -> DohSet {
     DohSet {
         id: "closed".to_owned(),
@@ -253,6 +283,16 @@ impl DohConfig {
         let text = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         crate::platform::settings::atomic_write(&path, &text)
             .map_err(|e| format!("Не удалось сохранить наборы DoH: {e}"))
+    }
+
+    /// Saves the sets from the window. The master switch belongs to the
+    /// svc (set on start, cleared by a user stop): the window's copy may
+    /// be older, so the stored value is kept. Writing the window's copy
+    /// back turned DoH off after the next restart.
+    pub fn save_sets(&self) -> Result<(), String> {
+        let mut merged = self.clone();
+        merged.enabled = Self::load().enabled;
+        merged.save()
     }
 
     /// Changes the stored master switch only.
@@ -1280,54 +1320,62 @@ impl DohService {
         .ok_or_else(|| "Нет набора для проверки".to_owned())?
         .clone();
 
-        // Servers in order, like the forwarder: the first good answer is
-        // reported; otherwise the last server's outcome.
-        let query = build_query(&name, 1, 0x5a5a);
-        let mut result = DohTestResult { name: name.clone(), set_name: set.name.clone(), ..Default::default() };
-        for url in set.servers() {
-            let started = Instant::now();
-            let pinned = {
-                let set = set.clone();
-                let url = url.clone();
-                tokio::task::spawn_blocking(move || pin_address(&set, &url))
-                    .await
-                    .map_err(|e| e.to_string())?
-            };
-            let outcome = match pinned.and_then(|pinned| build_client(&url, pinned)) {
-                Ok(client) => doh_exchange(&client, &url, &query).await,
-                Err(e) => Err(e),
-            };
-            let ms = started.elapsed().as_millis() as u64;
-            result = match outcome {
-                Ok(answer) => {
-                    let addresses = answer_addresses(&answer);
-                    let error = match rcode(&answer) {
-                        _ if !usable_answer(&answer) && rcode(&answer) == 0 => {
-                            Some("Сервер ответил 0.0.0.0 — не работает".to_owned())
-                        }
-                        0 if addresses.is_empty() => Some("Сервер ответил без адресов".to_owned()),
-                        0 => None,
-                        3 => Some("Сервер ответил: такого имени нет".to_owned()),
-                        code => Some(format!("Сервер ответил ошибкой (код {code})")),
-                    };
-                    DohTestResult { name: name.clone(), set_name: set.name.clone(), ms, server: url, addresses, error }
-                }
-                Err(e) => DohTestResult {
-                    name: name.clone(),
-                    set_name: set.name.clone(),
-                    ms,
-                    server: url,
-                    addresses: Vec::new(),
-                    error: Some(e),
-                },
-            };
-            if result.error.is_none() {
-                break;
-            }
-        }
+        let result = query_set(&name, &set).await?;
         *self.last_test.lock() = Some(result);
         Ok(self.status())
     }
+}
+
+/// Asks the servers of `set` for the IPv4 address of `name`, in order
+/// like the forwarder: the first good answer is reported, otherwise the
+/// last server's outcome. Needs no running forwarder and no rights, so
+/// the window can check a set that is not saved yet.
+pub async fn query_set(name: &str, set: &DohSet) -> Result<DohTestResult, String> {
+    let name = name.to_owned();
+    let query = build_query(&name, 1, 0x5a5a);
+    let mut result = DohTestResult { name: name.clone(), set_name: set.name.clone(), ..Default::default() };
+    for url in set.servers() {
+        let started = Instant::now();
+        let pinned = {
+            let set = set.clone();
+            let url = url.clone();
+            tokio::task::spawn_blocking(move || pin_address(&set, &url))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let outcome = match pinned.and_then(|pinned| build_client(&url, pinned)) {
+            Ok(client) => doh_exchange(&client, &url, &query).await,
+            Err(e) => Err(e),
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        result = match outcome {
+            Ok(answer) => {
+                let addresses = answer_addresses(&answer);
+                let error = match rcode(&answer) {
+                    _ if !usable_answer(&answer) && rcode(&answer) == 0 => {
+                        Some("Сервер ответил 0.0.0.0 — не работает".to_owned())
+                    }
+                    0 if addresses.is_empty() => Some("Сервер ответил без адресов".to_owned()),
+                    0 => None,
+                    3 => Some("Сервер ответил: такого имени нет".to_owned()),
+                    code => Some(format!("Сервер ответил ошибкой (код {code})")),
+                };
+                DohTestResult { name: name.clone(), set_name: set.name.clone(), ms, server: url, addresses, error }
+            }
+            Err(e) => DohTestResult {
+                name: name.clone(),
+                set_name: set.name.clone(),
+                ms,
+                server: url,
+                addresses: Vec::new(),
+                error: Some(e),
+            },
+        };
+        if result.error.is_none() {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
