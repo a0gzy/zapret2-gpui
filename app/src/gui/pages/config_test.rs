@@ -86,7 +86,7 @@ pub fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -
     } else {
         page = page.child(setup_card(shell, cx));
         page = page.child(strategies_card(shell, cx));
-        if shell.config_test.kind == TestKind::Standard {
+        if shell.config_test.kind != TestKind::Dpi {
             page = page.child(lists_card(shell, window, cx));
         }
     }
@@ -105,7 +105,11 @@ pub fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -
 fn setup_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let kind = shell.config_test.kind;
     let mut kinds = theme::segments();
-    for (k, label) in [(TestKind::Standard, "Стандартный: HTTP, TLS, пинг"), (TestKind::Dpi, "DPI-чекер TCP 16-20")] {
+    for (k, label) in [
+        (TestKind::Standard, "Стандартный: HTTP, TLS, пинг"),
+        (TestKind::Dpi, "DPI-чекер TCP 16-20"),
+        (TestKind::Domains, "Домены, как в ByeByeDPI"),
+    ] {
         kinds = kinds.child(
             theme::segment(label, k == kind)
                 .id(SharedString::from(format!("ct-kind-{k:?}")))
@@ -118,6 +122,7 @@ fn setup_card(shell: &mut Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let hint = match kind {
         TestKind::Standard => "Как «Run Tests → Standard» у Flowseal: каждая стратегия по очереди, на каждом адресе запросы HTTP/1.1, только TLS 1.2 и только TLS 1.3 (годится любой ответ сервера) и TCP-пинг. Плюс проверка из ByeByeDPI: страница скачивается целиком, обрыв на середине — провал.",
         TestKind::Dpi => "Как «DPI checkers» у Flowseal: хосты из набора hyperion-cs/dpi-checkers на зарубежных хостингах. Короткий запрос проходит, а отправка 64 КБ зависает — значит, цензор режет соединение после 16–20 КБ. Чем меньше таких признаков, тем лучше стратегия.",
+        TestKind::Domains => "Как проверка сайтов в ByeByeDPI: каждая стратегия по очереди, каждый домен из выбранных наборов открывается одним запросом, и страница должна скачаться целиком, до заявленного размера (до 1 МБ). Итог — сколько доменов открылось. Наборы YouTube, видеосерверы, Discord, Telegram, соцсети, Cloudflare — те же, что в ByeByeDPI.",
     };
     let count = shell.config_test.selected.len();
     let start = if count == 0 {
@@ -452,6 +457,7 @@ fn progress_card(state: &TestState, cx: &mut Context<Shell>) -> impl IntoElement
                         .child(theme::caps(match state.kind {
                             TestKind::Standard => "ТЕСТ КОНФИГОВ · СТАНДАРТНЫЙ",
                             TestKind::Dpi => "ТЕСТ КОНФИГОВ · DPI TCP 16-20",
+                            TestKind::Domains => "ТЕСТ КОНФИГОВ · ДОМЕНЫ (BYEBYEDPI)",
                         }))
                         .child(theme::title(format!("{} из {}: {}", state.index, state.total, state.current), 18.0)),
                 )
@@ -592,6 +598,10 @@ fn details(r: &ConfigResult) -> impl IntoElement {
                 .text_color(color(theme::TEXT_2))
                 .child(t.name.clone()),
         );
+        if t.page_only {
+            block = block.child(line.child(token("Страница", t.body)));
+            continue;
+        }
         if !t.ping_only {
             line = line
                 .child(token("HTTP", t.http))

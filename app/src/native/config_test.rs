@@ -354,6 +354,8 @@ impl Check {
 pub struct TargetResult {
     pub name: String,
     pub ping_only: bool,
+    /// Only the whole-page check ran (the ByeByeDPI-style test).
+    pub page_only: bool,
     pub http: Check,
     pub tls12: Check,
     pub tls13: Check,
@@ -471,6 +473,9 @@ pub enum TestKind {
     #[default]
     Standard,
     Dpi,
+    /// ByeByeDPI's site check: every domain opened once, the page must
+    /// arrive whole.
+    Domains,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -633,10 +638,27 @@ async fn tcp_ping(host: &str) -> Option<u64> {
     Some(started_connect.elapsed().as_millis() as u64)
 }
 
+/// ByeByeDPI's check of one site: a GET whose body must arrive to its
+/// declared length. No HEAD probes and no ping: one page, pass or fail.
+async fn check_page(t: Target) -> TargetResult {
+    let url = t.url.clone().unwrap_or_else(|| format!("https://{}", t.host));
+    TargetResult {
+        name: t.name,
+        ping_only: false,
+        page_only: true,
+        http: Check::Skipped,
+        tls12: Check::Skipped,
+        tls13: Check::Skipped,
+        body: body_check(&url).await,
+        ping_ms: None,
+    }
+}
+
 async fn check_target(t: Target, body: bool) -> TargetResult {
     let mut r = TargetResult {
         name: t.name.clone(),
         ping_only: t.url.is_none(),
+        page_only: false,
         http: Check::Skipped,
         tls12: Check::Skipped,
         tls13: Check::Skipped,
@@ -780,14 +802,15 @@ impl Core {
     async fn measure_config(&self, result: &mut ConfigResult, request: &TestRequest, targets: &[Target], suite: &[SuiteEntry]) {
         let sem = Arc::new(Semaphore::new(PARALLEL));
         match request.kind {
-            TestKind::Standard => {
+            TestKind::Standard | TestKind::Domains => {
                 let mut set = tokio::task::JoinSet::new();
                 for (i, t) in targets.iter().cloned().enumerate() {
                     let sem = sem.clone();
                     let body = request.body_check;
+                    let pages = request.kind == TestKind::Domains;
                     set.spawn(async move {
                         let _permit = sem.acquire_owned().await;
-                        (i, check_target(t, body).await)
+                        (i, if pages { check_page(t).await } else { check_target(t, body).await })
                     });
                 }
                 let mut out: Vec<Option<TargetResult>> = vec![None; targets.len()];
@@ -847,10 +870,14 @@ impl Core {
             return;
         }
 
-        let targets = active_targets(&load_lists());
+        let mut targets = active_targets(&load_lists());
+        if request.kind == TestKind::Domains {
+            // Pages only: ping-only entries have nothing to download.
+            targets.retain(|t| t.url.is_some());
+        }
         let (suite, fresh) = match request.kind {
             TestKind::Dpi => dpi_suite().await,
-            TestKind::Standard => (Vec::new(), true),
+            TestKind::Standard | TestKind::Domains => (Vec::new(), true),
         };
         match request.kind {
             TestKind::Standard => {
@@ -860,6 +887,14 @@ impl Core {
                 }
                 STATE.lock().targets = targets.len();
                 log(self, format!("Стандартный тест: {} стратегий, {} адресов", ids.len(), targets.len()));
+            }
+            TestKind::Domains => {
+                if targets.is_empty() {
+                    STATE.lock().error = Some("Не выбрано ни одного набора доменов".into());
+                    return;
+                }
+                STATE.lock().targets = targets.len();
+                log(self, format!("Проверка доменов (как в ByeByeDPI): {} стратегий, {} доменов", ids.len(), targets.len()));
             }
             TestKind::Dpi => {
                 STATE.lock().targets = suite.len();
@@ -978,7 +1013,7 @@ fn write_report(state: &TestState, request: &TestRequest) -> Result<PathBuf, Str
     let mut text = String::new();
     let _ = writeln!(text, "=== ZAPRET2 CONFIG TEST REPORT ===");
     let _ = writeln!(text, "Program    : zapret2 {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(text, "Test type  : {}", match request.kind { TestKind::Standard => "standard", TestKind::Dpi => "dpi (tcp 16-20)" });
+    let _ = writeln!(text, "Test type  : {}", match request.kind { TestKind::Standard => "standard", TestKind::Dpi => "dpi (tcp 16-20)", TestKind::Domains => "domains (byebyedpi site check)" });
     let _ = writeln!(text, "Configs    : {} of {}", state.results.iter().filter(|r| !r.baseline).count(), request.strategies.len());
     let _ = writeln!(text, "Targets    : {}", state.targets);
     let _ = writeln!(text, "Duration   : {} s", state.elapsed());
@@ -990,7 +1025,9 @@ fn write_report(state: &TestState, request: &TestRequest) -> Result<PathBuf, Str
             continue;
         }
         for t in &r.targets {
-            if t.ping_only {
+            if t.page_only {
+                let _ = writeln!(text, "  {:<40} PAGE:{}", t.name, t.body.word());
+            } else if t.ping_only {
                 let _ = writeln!(text, "  {:<40} ping: {}", t.name, t.ping_ms.map_or("timeout".into(), |ms| format!("{ms} ms")));
             } else {
                 let _ = writeln!(
@@ -1078,6 +1115,7 @@ mod tests {
         r.targets.push(TargetResult {
             name: "a".into(),
             ping_only: false,
+            page_only: false,
             http: Check::Ok,
             tls12: Check::Fail,
             tls13: Check::Unsup,
@@ -1087,6 +1125,7 @@ mod tests {
         r.targets.push(TargetResult {
             name: "p".into(),
             ping_only: true,
+            page_only: false,
             http: Check::Skipped,
             tls12: Check::Skipped,
             tls13: Check::Skipped,
@@ -1096,6 +1135,22 @@ mod tests {
         r.tally();
         assert_eq!((r.ok, r.total), (2, 4));
         assert_eq!(r.avg_ping_ms, Some(10));
+        // A page-only site counts once: its download.
+        let mut pages = ConfigResult::new("y", "y", false);
+        for (name, body) in [("ok.com", Check::Ok), ("cut.com", Check::Fail)] {
+            pages.targets.push(TargetResult {
+                name: name.into(),
+                ping_only: false,
+                page_only: true,
+                http: Check::Skipped,
+                tls12: Check::Skipped,
+                tls13: Check::Skipped,
+                body,
+                ping_ms: None,
+            });
+        }
+        pages.tally();
+        assert_eq!((pages.ok, pages.total), (1, 2));
     }
 
     #[test]
