@@ -30,6 +30,9 @@ mod svc_ipc;
 #[path = "../native/backend.rs"]
 #[allow(dead_code, unused_imports)]
 mod backend;
+#[path = "../native/config_test.rs"]
+#[allow(dead_code)]
+mod config_test;
 #[path = "../native/icons.rs"]
 mod icons;
 #[path = "../native/repaint.rs"]

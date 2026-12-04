@@ -104,12 +104,28 @@ pub fn candidates() -> Vec<String> {
         .map(|s| s.id)
         .collect();
     let include_z1 = settings::load_settings().autotune_include_zapret1;
-    ZAPRET2_CANDIDATES
+    // The Flowseal zapret2 collection goes right after the proven
+    // presets, before kinlay0: it is the most used set of the two.
+    let flowseal: Vec<String> = crate::engine::flowseal2::catalog()
+        .into_iter()
+        .filter(|s| s.parsed.is_ok())
+        .map(|s| s.id)
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for id in ZAPRET2_CANDIDATES
         .iter()
         .chain(ZAPRET1_CANDIDATES.iter().filter(|_| include_z1))
         .filter(|id| installed.iter().any(|i| i == *id))
-        .map(|id| (*id).to_owned())
-        .collect()
+    {
+        if id.starts_with("kinlay0-") && !out.iter().any(|o| o.starts_with(crate::engine::flowseal2::ID_PREFIX)) {
+            out.extend(flowseal.iter().filter(|f| installed.contains(f)).cloned());
+        }
+        out.push((*id).to_owned());
+    }
+    if !out.iter().any(|o| o.starts_with(crate::engine::flowseal2::ID_PREFIX)) {
+        out.extend(flowseal.iter().filter(|f| installed.contains(f)).cloned());
+    }
+    out
 }
 
 /// zapret1 = the Flowseal presets on the winws engine.
@@ -350,7 +366,7 @@ impl Core {
 
     /// Starts the engine and waits until it is Running (up to ~6 s), then
     /// lets WinDivert settle for a second before measuring.
-    async fn launch_for_probe(&self, launch: &Launch) -> Result<bool, String> {
+    pub(super) async fn launch_for_probe(&self, launch: &Launch) -> Result<bool, String> {
         match launch {
             Launch::Strategy(id) => self.start(Some(id.clone())).await?,
             Launch::Args(args) => {

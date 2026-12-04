@@ -3,6 +3,7 @@
 
 pub mod apps;
 pub mod collector;
+pub mod config_test;
 pub mod diagnostics;
 pub mod groups;
 pub mod home;
