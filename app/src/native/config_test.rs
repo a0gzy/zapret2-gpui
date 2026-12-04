@@ -40,6 +40,9 @@ const PARALLEL: usize = 12;
 const MAX_TARGETS: usize = 150;
 const BODY_LIMIT: u64 = 1024 * 1024;
 const DPI_UPLOAD: usize = 64 * 1024;
+/// How long one "any IP list" request lasts; renewed before each
+/// strategy, so it only has to cover one measurement.
+const IPSET_ANY_SECS: u64 = 300;
 const DPI_SUITE_URL: &str = "https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/suite.v2.json";
 static DPI_SUITE_FALLBACK: &str = include_str!("../../../strategies/imported/dpi-checkers/suite.v2.json");
 
@@ -863,7 +866,7 @@ impl Core {
                 log(
                     self,
                     format!(
-                        "DPI-чекер TCP 16-20: {} стратегий, {} хостов{}",
+                        "DPI-чекер TCP 16-20: {} стратегий, {} хостов{}. IP-список на время теста — «любой», как в тесте Flowseal",
                         ids.len(),
                         suite.len(),
                         if fresh { "" } else { " (список с сайта не загрузился, взята копия из программы)" }
@@ -911,6 +914,13 @@ impl Core {
             self.ctx.request_repaint();
             let mut r = ConfigResult::new(id, &name, false);
             last_started = Some(id.clone());
+            if request.kind == TestKind::Dpi {
+                // Like Flowseal's test: the suite hosts are mostly not in
+                // ipset-all.txt, so the IP list goes to "any" for the run.
+                if let Err(e) = crate::engine::supervisor::request_ipset_any(IPSET_ANY_SECS) {
+                    log(self, format!("Не удалось переключить IP-список на «любой»: {e}"));
+                }
+            }
             match self.launch_for_probe(&Launch::Strategy(id.clone())).await {
                 Ok(true) => {
                     self.measure_config(&mut r, &request, &targets, &suite).await;
@@ -937,6 +947,9 @@ impl Core {
             STATE.lock().results.push(r);
         }
 
+        if request.kind == TestKind::Dpi {
+            let _ = crate::engine::supervisor::request_ipset_any(0);
+        }
         let restored = self.restore_after_cycle(was_running, original, last_started, false).await;
         if !restored {
             self.notify(NoticeKind::Error, "Не удалось вернуть прежнюю стратегию после теста");

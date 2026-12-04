@@ -76,6 +76,64 @@ pub(crate) fn auto_hostlist_path(lists_dir: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Flag file in the config folder: while it holds a future unix time,
+/// engine starts get an empty IP list in place of `ipset-all.txt`.
+const IPSET_ANY_FLAG: &str = "ipset-any-until";
+/// The empty list put in place of `ipset-all.txt` ("any" IP).
+const IPSET_ANY_FILE: &str = "ipset-any.txt";
+
+/// Asks the service to start strategies with the IP list in "any" mode
+/// for `for_secs` seconds (0 = back to the normal list). Flowseal's
+/// DPI test does the same: the TCP 16-20 suite hosts are mostly not in
+/// `ipset-all.txt`, so with the loaded list no strategy touches them and
+/// every strategy looks like no bypass. The flag expires by itself, so a
+/// crashed test cannot leave the next normal start with it.
+#[allow(dead_code)] // called by the window, not by the service
+pub(crate) fn request_ipset_any(for_secs: u64) -> Result<(), String> {
+    let path = crate::platform::settings::config_dir().join(IPSET_ANY_FLAG);
+    if for_secs == 0 {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + for_secs;
+    std::fs::write(&path, until.to_string()).map_err(|e| e.to_string())
+}
+
+fn ipset_any_active() -> bool {
+    let path = crate::platform::settings::config_dir().join(IPSET_ANY_FLAG);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    text.trim().parse::<u64>().is_ok_and(|until| until > now)
+}
+
+/// Points every `--ipset=…ipset-all.txt` at an empty list. An empty
+/// ipset matches any address. Returns true when something was replaced.
+fn apply_ipset_any(args: &mut [String], empty_list: &str) -> bool {
+    let mut changed = false;
+    for arg in args.iter_mut() {
+        let is_all = arg
+            .strip_prefix("--ipset=")
+            .is_some_and(|path| path.trim_matches('"').replace('\\', "/").ends_with("ipset-all.txt"));
+        if is_all {
+            *arg = format!("--ipset={empty_list}");
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Reads a hostlist file into a normalized domain set (lowercase,
 /// `^` prefix stripped, comments and blanks skipped). A missing or
 /// unreadable file yields an empty set: coverage checks must never
@@ -2774,6 +2832,19 @@ impl Supervisor {
             self.log("info", "Engine args: first profile opened without --new (an empty profile 1 would catch all traffic)");
         }
 
+        if ipset_any_active() {
+            let empty = lists_dir.join(IPSET_ANY_FILE);
+            match std::fs::write(&empty, "") {
+                Ok(()) => {
+                    let empty = empty.to_string_lossy().replace('\\', "/");
+                    if apply_ipset_any(&mut final_args, &empty) {
+                        self.log("info", "Config test: IP list switched to 'any' for this start (empty ipset in place of ipset-all.txt)");
+                    }
+                }
+                Err(e) => self.log("warn", &format!("Config test: could not write the empty IP list, keeping ipset-all.txt: {e}")),
+            }
+        }
+
         Ok(final_args)
     }
 
@@ -3438,6 +3509,27 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn ipset_any_replaces_only_the_all_list() {
+        let mut args: Vec<String> = [
+            "--filter-tcp=443",
+            "--ipset=lists/ipset-all.txt",
+            "--ipset-exclude=lists/ipset-exclude.txt",
+            "--ipset=\"C:\\z\\lists\\ipset-all.txt\"",
+            "--ipset=lists/ipset-discord.txt",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert!(apply_ipset_any(&mut args, "C:/z/lists/ipset-any.txt"));
+        assert_eq!(args[1], "--ipset=C:/z/lists/ipset-any.txt");
+        assert_eq!(args[2], "--ipset-exclude=lists/ipset-exclude.txt");
+        assert_eq!(args[3], "--ipset=C:/z/lists/ipset-any.txt");
+        assert_eq!(args[4], "--ipset=lists/ipset-discord.txt");
+        let mut none = vec!["--hostlist=lists/list-general.txt".to_owned()];
+        assert!(!apply_ipset_any(&mut none, "x"));
     }
 
     #[test]

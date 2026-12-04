@@ -99,7 +99,11 @@ pub fn poll(shell: &mut Shell) {
     }
     let state = &shell.network.doh;
     let due = state.last_poll.is_none_or(|at| at.elapsed() >= POLL);
-    if state.status.running && due && !state.action.busy() {
+    // Also while it is switched on but not up yet: at the service start
+    // the autostart takes a few seconds (longer at boot, before the
+    // network), and the screen must catch the moment it comes up.
+    let waiting = state.config.enabled && !state.status.running;
+    if (state.status.running || waiting) && due && !state.action.busy() {
         let bg = shell.bg.clone();
         shell.network.doh.request(&bg);
     }
@@ -404,6 +408,24 @@ fn main_card(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         card = card.child(line);
     } else if shell.preview {
         card = card.child(theme::faint("Предпросмотр: служба не опрашивается."));
+    } else if state.config.enabled {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(if status.last_error.is_some() {
+                    theme::pill("НЕ ЗАПУСТИЛСЯ", theme::BAD)
+                } else {
+                    theme::pill("ЗАПУСКАЕТСЯ", theme::WARN)
+                })
+                .child(theme::faint(if status.last_error.is_some() {
+                    "Служба повторяет попытки первые минуты после старта; причина ниже. Можно включить переключателем вручную."
+                } else {
+                    "Служба включает смарт DNS. После загрузки Windows это может занять до пары минут: ждём сеть."
+                })),
+        );
     } else {
         card = card.child(theme::faint("Выключено."));
     }
