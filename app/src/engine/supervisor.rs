@@ -2770,7 +2770,54 @@ impl Supervisor {
             }
         }
 
+        if Self::fix_leading_new(&mut final_args) {
+            self.log("info", "Engine args: first profile opened without --new (an empty profile 1 would catch all traffic)");
+        }
+
         Ok(final_args)
+    }
+
+    /// The engine starts with profile 1 already open. When an argument
+    /// list opens its first profile with `--new` and nothing profile-level
+    /// came before it, profile 1 stays empty: an empty profile matches
+    /// every packet, so all real profiles after it are unreachable and
+    /// the bypass does nothing ("Profile 1 has empty filter. Everything
+    /// after this profile is unreachable" in winws2 v1.0.8). The leading
+    /// `--new[=name]` becomes `--name=name` (or is dropped). Returns
+    /// whether the list changed.
+    pub(crate) fn fix_leading_new(args: &mut Vec<String>) -> bool {
+        const PROFILE_LEVEL: [&str; 14] = [
+            "--filter-",
+            "--hostlist",
+            "--ipset",
+            "--lua-desync",
+            "--payload",
+            "--in-range",
+            "--out-range",
+            "--name",
+            "--template",
+            "--import",
+            "--dpi-desync",
+            "--skip",
+            "--dup",
+            "--orig",
+        ];
+        let Some(first) = args.iter().position(|a| a == "--new" || a.starts_with("--new=")) else {
+            return false;
+        };
+        if args[..first]
+            .iter()
+            .any(|a| PROFILE_LEVEL.iter().any(|p| a.starts_with(p)))
+        {
+            return false;
+        }
+        match args[first].strip_prefix("--new=").map(str::to_owned) {
+            Some(name) if !name.is_empty() => args[first] = format!("--name={name}"),
+            _ => {
+                args.remove(first);
+            }
+        }
+        true
     }
 
     /// Normalizes `--dpi-desync*` fake-blob file references in an engine
@@ -3388,6 +3435,42 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn leading_new_becomes_the_first_profile_name() {
+        let mut args = strings(&["--debug=0", "--wf-tcp-out=443", "--lua-init=@zapret-lib.lua", "--blob=a:@a.bin", "--new=quic", "--filter-udp=443", "--new=tls", "--filter-tcp=443"]);
+        assert!(Supervisor::fix_leading_new(&mut args));
+        assert_eq!(args[4], "--name=quic");
+        assert_eq!(args.iter().filter(|a| a.starts_with("--new")).count(), 1);
+        // Idempotent.
+        assert!(!Supervisor::fix_leading_new(&mut args));
+
+        let mut bare = strings(&["--wf-tcp-out=443", "--new", "--filter-tcp=443", "--new", "--filter-udp=443"]);
+        assert!(Supervisor::fix_leading_new(&mut bare));
+        assert_eq!(bare, strings(&["--wf-tcp-out=443", "--filter-tcp=443", "--new", "--filter-udp=443"]));
+
+        // A list whose first profile already has content is left alone.
+        let mut fine = strings(&["--wf-tcp-out=443", "--filter-tcp=443", "--lua-desync=multisplit", "--new", "--filter-udp=443"]);
+        assert!(!Supervisor::fix_leading_new(&mut fine));
+        let mut winws1 = strings(&["--wf-tcp=443", "--filter-tcp=443", "--dpi-desync=fake", "--new", "--filter-udp=443"]);
+        assert!(!Supervisor::fix_leading_new(&mut winws1));
+    }
+
+    #[test]
+    fn ultimate_and_imported_builders_get_a_named_first_profile() {
+        let bin_dir = Path::new("C:/z/bin");
+        let lists_dir = Path::new("C:/z/lists");
+        let mut args = Supervisor::build_ultimate_args_with_auto(bin_dir, lists_dir, None);
+        assert!(Supervisor::fix_leading_new(&mut args), "Ultimate opens its first profile with --new");
+        let profiles = args.iter().filter(|a| a.starts_with("--name=") || a.starts_with("--new")).count();
+        let first = args.iter().position(|a| a.starts_with("--name=") || a.starts_with("--new")).unwrap();
+        assert!(args[first].starts_with("--name="));
+        assert!(profiles > 3);
+    }
 
     #[test]
     fn test_windivert_in_use_line_classification() {

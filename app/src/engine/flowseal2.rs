@@ -993,7 +993,24 @@ pub fn build_args(s: &Fs2Strategy, inputs: &BuildInputs) -> Result<Vec<String>, 
     if parsed.youtube_ws_at == Some(parsed.profiles.len()) && ws != YoutubeWs::Disabled {
         push_youtube_ws(&mut args, ws);
     }
+    open_first_profile(&mut args);
     Ok(args)
+}
+
+/// Every profile above starts with `--new=<name>`, but the engine already
+/// has profile 1 open from the start: a leading `--new` would leave it
+/// empty, and an empty profile matches all traffic, so every real profile
+/// after it is unreachable ("Profile 1 has empty filter" in the engine
+/// output). The first profile therefore only takes its name.
+fn open_first_profile(args: &mut Vec<String>) {
+    if let Some(first) = args.iter().position(|a| a == "--new" || a.starts_with("--new=")) {
+        match args[first].strip_prefix("--new=") {
+            Some(name) => args[first] = format!("--name={name}"),
+            None => {
+                args.remove(first);
+            }
+        }
+    }
 }
 
 fn push_youtube_ws(args: &mut Vec<String>, ws: YoutubeWs) {
@@ -1304,7 +1321,12 @@ mod tests {
         assert!(args.contains(&"--blob=quic_google:@quic_initial_www_google_com.bin".to_owned()));
         assert!(!args.iter().any(|a| a.contains("gamefilter")));
         assert!(!args.iter().any(|a| a.contains('{')));
-        assert!(!args.iter().any(|a| a.starts_with("--import") || a.starts_with("--template") || a.starts_with("--name")));
+        assert!(!args.iter().any(|a| a.starts_with("--import") || a.starts_with("--template")));
+        // The first profile is named, not opened with --new: a leading --new
+        // would leave the engine's profile 1 empty and swallow all traffic.
+        let first = args.iter().position(|a| a.starts_with("--name=") || a.starts_with("--new")).unwrap();
+        assert_eq!(args[first], "--name=domain_quic");
+        assert_eq!(args.iter().filter(|a| a.starts_with("--name=")).count(), 1);
         // The template h was expanded into Domain TLS, with the nested i.
         let dt = args.iter().position(|a| a == "--new=domain_tls").unwrap();
         let next = args[dt + 1..].iter().position(|a| a.starts_with("--new=")).unwrap() + dt + 1;
@@ -1324,7 +1346,7 @@ mod tests {
         assert!(args.contains(&"--wf-tcp-empty=1".to_owned()));
         assert!(args.contains(&"--blob=gz:0x00000000".to_owned()));
         assert!(args.contains(&"--lua-init=@wssize-retry.lua".to_owned()));
-        let ws = args.iter().position(|a| a == "--new=googlevideo_ws").unwrap();
+        let ws = args.iter().position(|a| a == "--name=googlevideo_ws").unwrap();
         let quic = args.iter().position(|a| a == "--new=domain_quic").unwrap();
         assert!(ws < quic, "YouTube WS goes where the bat puts it");
     }
@@ -1390,11 +1412,27 @@ mod tests {
                         out = run();
                     }
                     checked += 1;
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                        + &String::from_utf8_lossy(&out.stderr);
                     if !out.status.success() {
-                        let text = String::from_utf8_lossy(&out.stdout).into_owned()
-                            + &String::from_utf8_lossy(&out.stderr);
                         let tail: Vec<&str> = text.lines().rev().take(3).collect();
                         failed.push(format!("{file} {ws:?} game={game}: {}", tail.join(" | ")));
+                    } else if let Some(line) = text.lines().find(|l| l.contains("empty filter")) {
+                        // Accepted, but a profile swallows the ones after it.
+                        failed.push(format!("{file} {ws:?} game={game}: {}", line.trim()));
+                    } else {
+                        // An extra (empty) profile matches all traffic and
+                        // hides the real ones: the engine must count
+                        // exactly the profiles we built.
+                        let ours = args.iter().filter(|a| a.starts_with("--name=") || a.starts_with("--new")).count();
+                        let engine = text
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("we have "))
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(|n| n.parse::<usize>().ok());
+                        if engine != Some(ours) {
+                            failed.push(format!("{file} {ws:?} game={game}: engine counts {engine:?} profiles, we built {ours}"));
+                        }
                     }
                 }
             }
