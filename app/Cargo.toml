@@ -24,7 +24,7 @@ path = "src/gui/main.rs"
 required-features = ["gpui-ui"]
 
 [features]
-gpui-ui = ["dep:gpui-kit"]
+gpui-ui = ["dep:gpui-kit", "dep:markdown"]
 
 [build-dependencies]
 embed-resource = "2.5"
@@ -70,6 +70,9 @@ tray-icon = "0.25"
 # gpui pulls in desktop system libraries, so it stays out of the Linux
 # service build.
 gpui-kit = { version = "0.12", optional = true }
+# Renders docs/GUIDE.md into the HTML guide; already in the tree through
+# gpui-component, so it adds no new code to the build.
+markdown = { version = "1.0.0", optional = true }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies.windows]

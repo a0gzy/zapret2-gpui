@@ -50,6 +50,7 @@ mod strategy_mix;
 #[allow(dead_code)]
 mod tuning;
 
+mod guide;
 mod instance;
 mod pages;
 mod shell;
