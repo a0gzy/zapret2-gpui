@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+pub mod doh_resolver;
 pub mod events;
 pub mod flow_recorder;
 pub mod flowseal2;

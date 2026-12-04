@@ -24,6 +24,7 @@ use crate::engine::probes::{
     StrategyScreenResult,
 };
 use crate::engine::{LogEntry, RecorderStatus, SupervisorState, SupervisorStatus, TgProxyStatus};
+use crate::engine::doh_resolver::DohStatus;
 use crate::platform::process::discover_strategies;
 use crate::platform::settings;
 use crate::svc_client::{ensure_svc_attached, SvcClient};
@@ -420,6 +421,43 @@ impl Core {
             Some(client) => client.recorder_stop().await.map_err(recorder_error),
             None => Ok(RecorderStatus::default()),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // DoH forwarder for selected services (lives in the service)
+    // ------------------------------------------------------------------
+
+    /// State of the forwarder. A service that is not running has none:
+    /// asking must not start it.
+    #[allow(dead_code)]
+    pub async fn doh_status(&self) -> Result<DohStatus, String> {
+        match self.connected().await {
+            Some(client) => client.doh_status().await.map_err(doh_error),
+            None => Ok(DohStatus::default()),
+        }
+    }
+
+    /// Starts the forwarder, or restarts it with the saved set list.
+    #[allow(dead_code)]
+    pub async fn doh_start(&self) -> Result<DohStatus, String> {
+        let client = self.attached().await?;
+        client.doh_start().await.map_err(doh_error)
+    }
+
+    #[allow(dead_code)]
+    pub async fn doh_stop(&self) -> Result<DohStatus, String> {
+        match self.connected().await {
+            Some(client) => client.doh_stop().await.map_err(doh_error),
+            None => Ok(DohStatus::default()),
+        }
+    }
+
+    /// Resolves `name` over DoH through its set; the result is in
+    /// `last_test`.
+    #[allow(dead_code)]
+    pub async fn doh_test(&self, name: String) -> Result<DohStatus, String> {
+        let client = self.attached().await?;
+        client.doh_test(name, None).await.map_err(doh_error)
     }
 
     // ------------------------------------------------------------------
@@ -953,6 +991,15 @@ pub fn humanize_error(error: String) -> String {
 /// The address recorder answers in the service's own words; the common
 /// cases are explained, the rest is shown as it is.
 #[allow(dead_code)]
+#[allow(dead_code)]
+fn doh_error(error: String) -> String {
+    if error.contains("bad command") {
+        "Запущенная служба старой версии и не умеет DoH для сервисов. Закройте программу через «Выход» и запустите снова.".to_owned()
+    } else {
+        error
+    }
+}
+
 fn recorder_error(error: String) -> String {
     if error.contains("bad command") {
         "Запущенная служба старой версии и не умеет записывать соединения. Закройте программу через «Выход» и запустите снова.".to_owned()

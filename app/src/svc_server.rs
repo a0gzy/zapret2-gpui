@@ -144,6 +144,7 @@ async fn handle_client<S>(
                             secret: None,
                             rtt_ms: None,
                             recorder_status: None,
+                            doh_status: None,
                         }).await;
                     }
                     ClientMessage::Start { strategy_id, custom_args } => {
@@ -176,6 +177,7 @@ async fn handle_client<S>(
                             secret: None,
                             rtt_ms: None,
                             recorder_status: None,
+                            doh_status: None,
                         }).await;
                     }
                     ClientMessage::ClearLogs => {
@@ -195,6 +197,7 @@ async fn handle_client<S>(
                         // the pipe to vanish before replacing files.
                         let _ = tgproxy.stop().await;
                         stop_recorder(&recorder).await;
+                        stop_doh(false).await;
                         let _ = supervisor.stop().await;
                         std::process::exit(0);
                     }
@@ -224,6 +227,7 @@ async fn handle_client<S>(
                             secret: None,
                             rtt_ms: None,
                             recorder_status: None,
+                            doh_status: None,
                         }).await;
                     }
                     ClientMessage::TgproxySetConfig { port, secret } => {
@@ -244,6 +248,7 @@ async fn handle_client<S>(
                                 secret: Some(secret),
                                 rtt_ms: None,
                                 recorder_status: None,
+                                doh_status: None,
                             },
                             Err(e) => ServerMessage::err(e.to_string()),
                         };
@@ -267,6 +272,7 @@ async fn handle_client<S>(
                                 secret: None,
                                 rtt_ms: Some(rtt.as_millis() as u64),
                                 recorder_status: None,
+                                doh_status: None,
                             },
                             Err(e) => ServerMessage::err(e.to_string()),
                         };
@@ -298,6 +304,39 @@ async fn handle_client<S>(
                     }
                     ClientMessage::RecorderGetStatus => {
                         let _ = write_msg(&writer, &recorder_reply(&recorder)).await;
+                    }
+                    ClientMessage::DohStart => {
+                        // Binding, the DoH host lookup and NRPT (PowerShell)
+                        // block: keep them off the async workers.
+                        let started = tokio::task::spawn_blocking(|| {
+                            crate::engine::doh_resolver::global().start()
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        let reply = match started {
+                            Ok(status) => doh_reply(status),
+                            Err(e) => ServerMessage::err(e),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
+                    }
+                    ClientMessage::DohStop => {
+                        stop_doh(true).await;
+                        let status = crate::engine::doh_resolver::global().status();
+                        let _ = write_msg(&writer, &doh_reply(status)).await;
+                    }
+                    ClientMessage::DohGetStatus => {
+                        let status = crate::engine::doh_resolver::global().status();
+                        let _ = write_msg(&writer, &doh_reply(status)).await;
+                    }
+                    ClientMessage::DohTest { name, set_id } => {
+                        let reply = match crate::engine::doh_resolver::global()
+                            .test(&name, set_id.as_deref())
+                            .await
+                        {
+                            Ok(status) => doh_reply(status),
+                            Err(e) => ServerMessage::err(e),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
                     }
                 }
             }
@@ -335,7 +374,30 @@ fn recorder_reply(recorder: &FlowRecorder) -> ServerMessage {
         secret: None,
         rtt_ms: None,
         recorder_status: Some(recorder.status()),
+        doh_status: None,
     }
+}
+
+/// Reply to the `doh-*` commands.
+fn doh_reply(status: crate::engine::doh_resolver::DohStatus) -> ServerMessage {
+    ServerMessage::Response {
+        ok: true,
+        error: None,
+        status: None,
+        logs: None,
+        tgproxy_status: None,
+        secret: None,
+        rtt_ms: status.last_test.as_ref().map(|t| t.ms),
+        recorder_status: None,
+        doh_status: Some(status),
+    }
+}
+
+/// Stops the DoH forwarder and removes its NRPT rules (PowerShell, so off
+/// the async workers). `user` clears the autostart flag; a shutdown keeps
+/// it.
+pub async fn stop_doh(user: bool) {
+    let _ = tokio::task::spawn_blocking(move || crate::engine::doh_resolver::global().stop(user)).await;
 }
 
 /// Stops the recording. Waiting for the observer threads blocks, so it

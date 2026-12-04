@@ -170,6 +170,22 @@ async fn main() {
         }
     });
 
+    // Local DoH forwarder for selected services: remove NRPT rules a
+    // crashed run may have left (they would point at a dead listener),
+    // then restore the forwarder when it was left enabled.
+    {
+        let log = supervisor.clone();
+        engine::doh_resolver::global().set_logger(move |level, message| log.log(level, message));
+    }
+    tokio::task::spawn_blocking(|| {
+        engine::doh_resolver::cleanup_stale_rules();
+        if engine::doh_resolver::DohConfig::load().enabled {
+            if let Err(e) = engine::doh_resolver::global().start() {
+                eprintln!("svc: failed to auto-start the DoH forwarder: {e}");
+            }
+        }
+    });
+
     #[cfg(windows)]
     println!("zapret2-svc started, listening on the named pipe.");
     // Linux: do NOT claim "listening" here — the server task below binds
@@ -195,5 +211,6 @@ async fn main() {
     server_task.abort();
     let _ = tgproxy.stop().await;
     stop_recorder(&recorder).await;
+    crate::svc_server::stop_doh(false).await;
     let _ = supervisor.stop().await;
 }
